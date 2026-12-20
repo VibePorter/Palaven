@@ -1,0 +1,15 @@
+# ME3 Switch and Windows: copy either uncommented setting to your active me3.toml.
+# Restart the game after changing either setting. Omitted/true keeps the game default.
+# me3_motion_blur = false
+# me3_depth_of_field = false # Removes lens blur; keeps the combined post-process pass.
+
+# Optional next-launch choices under Options -> Graphics (off unless enabled).
+# me3_postprocess_menu = true
+# Explicit menu Off/Game Default wins over TOML for that effect; Use TOML
+# and in-game reset restore TOML control. Close and reopen the port to apply.
+# Frame Rate Limit choices: Use TOML / 30 / 40 / 45 / 60 FPS (restart).
+ # Use TOML keeps the existing Renut cap or stock pacing. Optional direct cap:
+# me2_fps_limit = 45
+# PC Render Resolution: 480p/720p/1080p/1440p or Use TOML.
+ # Switch Handheld and Docked Render Resolution are independent; Use TOML keeps the mode setting.
+# Switch uses the existing 720p fallback if the shader package is not scale-capable.

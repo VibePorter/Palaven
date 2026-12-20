@@ -1,0 +1,20 @@
+#pragma once
+#include <cstdint>
+
+namespace me3::network_indicator {
+struct ByteAt { std::uint32_t offset; std::uint8_t value; };
+// TU6 SFXOnlineComponentUI.ShowNetworkWaitUI, relocated runtime bytecode.
+inline constexpr ByteAt kWait[] = {
+  {0,0x0F},{0x1F,0x1C},{0x29,0x63},{0x34,0x71},{0x35,0x19},
+  {0x4B,0x65},{0x62,0x1C},{0x6B,0x28},{0x6C,0x4A},{0x6D,0x16},
+  {0x6E,0x06},{0x6F,0x00},{0x70,0xA9},{0x71,0x19},{0x87,0x65},
+  {0x9E,0x1C},{0xA7,0x28},{0xA8,0x16},{0xAB,0x53}
+};
+inline bool Matches(const std::uint8_t* script, std::uint32_t size,
+                    std::uint32_t operand) {
+  if (!script || size != 0xAC || operand != 0x63) return false;
+  for (const auto& byte : kWait)
+    if (script[byte.offset] != byte.value) return false;
+  return true;
+}
+}

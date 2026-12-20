@@ -1,0 +1,64 @@
+# optimised codegen: written by tools\codegen.ps1 -Flavor optimised from perf_overrides.toml.
+# ME3 (2026-12-13): the "optimised codegen" flavour for Mass Effect 3 (tools\codegen.ps1 -Flavor optimised copies this
+# file to codegen_flavor.toml, which sa2_manifest.toml includes). Root keys only: they must stay outside any table.
+#
+# Stage 1: the options of perf_overrides.me2.toml that need no per-function marks (see that file for the measurements
+# and the reasoning behind each). They only change how the C++ is written; the guest-visible result is the same.
+#   - cr0-cr7, ctr, xer and the lwarx reservation as C++ locals;
+#   - skip_msr: no mfmsr/mtmsrd fences or global lock around the guest atomic sequences (stwcx. is already a CAS);
+#   - dform_disp_split: D-form addresses as base + zext(reg) + disp (differs only past 2^32: a guest fault either way);
+#   - dcbt_prefetch: dcbt / dcbtst as host prefetches (the ultimate base's no-audit set; a hint only);
+#   - fctiwz_inline / fcti_inline / div_inline: the conversions and divisions as rex::ppc helpers (diet_ops.h);
+#   - the float mode options (fp_moves_modeless, fp_compares_modeless, fp_mode_lookahead, fp_copy_pairs): scalar float
+#     moves, compares, lfs/stfs and short scalar runs inside vector code use the any-mode helpers instead of switching
+#     the host's flush mode (an `msr fpcr`, ~40 ns on the A57). Exact here because REX_PPC_FIXED_FLUSH is 0 for ME3
+#     (sdk/include/rex/ppc/context.h, 2026-12-13: fixed flush zeroed denormal-bit copies and broke Umbra's title scene).
+#
+# Stage 2a (2026-12-13, the ultimate base's "diet"; generator ports from banjo-nx, sdk/src/codegen "codegen stage 2 port"):
+#   - non_volatile_as_local: r14-r31, f14-f31, v14-v31 as C++ locals, with non_volatile_as_local_keep = v64-v127 in ctx
+#     (Katamari: the Bink codec keeps constant vectors in v64-v127 across calls; as locals every movie decoded into
+#     green blocks). Audit: tools/read_before_write.py on a scratch codegen (out/audit/rbw2.txt, 16 functions): one
+#     real case, sub_8314F1CC (SEH epilogue piece reading the parent's r31), marked share_registers in overrides.toml.
+#     The rest: subfe/xor rX,rX,rX idioms (5), don't-care vperm/vrlimi operands (sub_82A7F220), a shifted-out vsldoi
+#     pipeline (sub_83189260), switch cases that read garbage in the guest too (sub_82E563A8 cases 20/21, sub_82E548C0
+#     case 19, past its 16 real entries), the setjmp callers' env copies (by design), setjmp itself (no longer called
+#     directly) and two words of padding after sub_83345150 (sub_833451F4, unreachable).
+#   - setjmp_address / longjmp_address: ME3's CRT setjmp sub_83333F70 / longjmp sub_83333C50 (libjpeg-style error path
+#     in sub_832FD930, sub_83312B98, sub_832FE6A0). Host setjmp/longjmp keyed by the guest buffer; the generator copies
+#     the caller's locals into env and back. Before this a guest longjmp could not transfer control at all.
+#   - elide_lr_stores: ctx.lr readers audited: diagnostics only (sa2_d3d_trace, function_dispatcher's trap, the Switch
+#     profiler's caller attribution) and save/restore around a guest call (me2_ini_override, me2_startup_movies,
+#     me2_stream_distance, xthread suspend context). A PIC `bl` to a local label keeps its store.
+#   - rotate_word_shifts (32-bit rlwinm/rlwimi forms) and fp_copy_forwarding (float copies across fneg/fabs/integer
+#     instructions without mode switches).
+#
+# Not yet: non_argument_as_local. tools/non_argument_audit.py reads ME3's post-codegen forms (REX_LOOP_LOCAL /
+# REX_LEAF_LOCAL) and the unnamed helper sub_8332DD70 as register reads (38961 ENTRY / 26583 RET, out/audit/
+# naa_stage1.txt): the tool needs teaching before its keep list means anything.
+cr_as_local = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+skip_msr = true
+dform_disp_split = true
+fctiwz_inline = true
+fp_moves_modeless = true
+fp_compares_modeless = true
+fp_mode_lookahead = true
+fp_mode_lookahead_past_branch = false
+fcti_inline = true
+fp_copy_pairs = true
+div_inline = true
+dcbt_prefetch = true
+# Stage 2a (see above).
+non_volatile_as_local = true
+# Build 35 (2026-12-14): the keep list is gone (work/keep_list_audit_1214.md): no ME3 function hands values to another
+# in v64-v127 (the only unsaved writer is the CRT longjmp; 7 readers are compiled particles / PhysX reading don't-care
+# operands; Bink's own BINK section 0x83658400-0x83668A28 has no v64+ at all). Switch back if movies go green or
+# garbled: the line below again + tools\codegen.ps1 -Flavor optimised.
+# non_volatile_as_local_keep = ["v64-v127"]
+elide_lr_stores = true
+setjmp_address = 0x83333F70
+longjmp_address = 0x83333C50
+rotate_word_shifts = true
+fp_copy_forwarding = true

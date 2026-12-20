@@ -1,0 +1,82 @@
+/**
+ ******************************************************************************
+ * Xenia : Xbox 360 Emulator Research Project                                 *
+ ******************************************************************************
+ * Copyright 2014 Ben Vanik. All rights reserved.                             *
+ * Released under the BSD license - see LICENSE in the root for more details. *
+ ******************************************************************************
+ *
+ * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+ */
+
+#include <rex/cvar.h>
+#include <mutex>
+
+#include <rex/filesystem/devices/stfs_container_entry.h>
+#include <rex/filesystem/devices/stfs_container_file.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include <rex/math.h>
+
+namespace rex::filesystem {
+
+REXCVAR_DEFINE_BOOL(me3_stfs_eof, false, "ME3", "Clear the transferred byte count at STFS EOF")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+StfsContainerFile::StfsContainerFile(uint32_t file_access, StfsContainerEntry* entry)
+    : File(file_access, entry), entry_(entry) {}
+
+StfsContainerFile::~StfsContainerFile() = default;
+
+void StfsContainerFile::Destroy() {
+  delete this;
+}
+
+// ME3 (2026-12-10, from mp3-nx's sdk-patches 0050): a package's data files are FILE*s shared by every open file of it,
+// read with a seek then a read: two guest threads streaming at once could each read from where the other seeked. One
+// read at a time, for every package.
+static std::mutex g_stfs_read_mutex;
+
+X_STATUS StfsContainerFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+                                     size_t* out_bytes_read) {
+  std::lock_guard<std::mutex> lock(g_stfs_read_mutex);
+  if (byte_offset >= entry_->size()) {
+    if (REXCVAR_GET(me3_stfs_eof)) *out_bytes_read = 0;
+    return X_STATUS_END_OF_FILE;
+  }
+
+  size_t src_offset = 0;
+  uint8_t* p = buffer.data();
+  size_t remaining_length = std::min(buffer.size(), entry_->size() - byte_offset);
+
+  *out_bytes_read = 0;
+  for (size_t i = 0; i < entry_->block_list().size(); i++) {
+    auto& record = entry_->block_list()[i];
+    if (src_offset + record.length <= byte_offset) {
+      // Doesn't begin in this region. Skip it.
+      src_offset += record.length;
+      continue;
+    }
+
+    size_t read_offset = (byte_offset > src_offset) ? byte_offset - src_offset : 0;
+    size_t read_length = std::min(record.length - read_offset, remaining_length);
+
+    auto& file = entry_->files()->at(record.file);
+    rex::filesystem::Seek(file, record.offset + read_offset, SEEK_SET);
+    auto num_read = fread(p, 1, read_length, file);
+
+    *out_bytes_read += num_read;
+    p += num_read;
+    src_offset += record.length;
+    remaining_length -= read_length;
+    if (remaining_length == 0) {
+      break;
+    }
+  }
+
+  return X_STATUS_SUCCESS;
+}
+
+}  // namespace rex::filesystem

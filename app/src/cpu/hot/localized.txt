@@ -1,0 +1,2 @@
+# Guest functions replaced by localized copies (tools/localize_native.py). ME3: none yet (ME2 list: localized.me2.txt).
+# <address> <what>
