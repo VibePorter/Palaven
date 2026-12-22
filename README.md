@@ -10,6 +10,11 @@
 [![Status](https://img.shields.io/badge/status-work%20in%20progress-ffb040?style=for-the-badge)](#-status)
 [![License](https://img.shields.io/badge/License-GPL--3.0-555?style=for-the-badge)](LICENSE)
 
+**[What it is](#-what-it-is)** · **[Status](#-status)** · **[Highlights](#-highlights)** · **[What we fixed](#-what-we-fixed)** ·
+**[Editions](#-supported-editions)** · **[Install](#-install)** · **[Build](#%EF%B8%8F-building-from-source)** ·
+**[Controls](#-controls)** · **[FAQ](#-faq)** · **[Troubleshooting](#-troubleshooting)** · **[Next](#-what-is-next)** ·
+**[Story](#-how-it-came-together)** · **[Docs](#-documentation)** · **[Credits](#-credits)**
+
 </div>
 
 ---
@@ -28,10 +33,11 @@ Palaven is the *Mass Effect 3* sibling of [Lazarus](https://github.com/VibePorte
   No emulator runs at play time: the Xbox 360 kernel, file system, audio (XMA) and input come from the SDK's runtime.
 - **A Direct3D-level renderer.** *Renut* hooks the game's own Direct3D calls (35 hooks, matched against another XDK 2.0
   title) and replays them through [plume](https://github.com/renderbag/plume): deko3d on the Switch, Vulkan on PC.
-  Shaders are converted ahead of time (Xenos microcode → SPIR-V → GLSL → DKSH).
+  The ~70,900 shaders of the game, its update and DLC are converted ahead of time (Xenos microcode → SPIR-V → GLSL →
+  DKSH).
 - **ME3-specific work:** TU6 addresses throughout (TU6 is a full relink), Umbra occlusion answers (GPU queries and a
-  guarded CPU rasteriser), a perf-hook set ported from ME2, DLC mounted in place, ME2 character import, Switch button
-  glyphs and gyro aiming.
+  guarded CPU rasteriser), static meshes drawn in groups, native versions of hot render-thread functions, DLC mounted
+  in place, ME2 character import, Switch button glyphs and gyro aiming.
 
 The game is ME3 at **TU6 (v0.0.6.14)**, XDK 2.0.20764, image base `0x82000000`. Packages use XMem LZX compression.
 
@@ -39,8 +45,104 @@ The game is ME3 at **TU6 (v0.0.6.14)**, XDK 2.0.20764, image base `0x82000000`. 
 
 > [!WARNING]
 > Work in progress. There is no download and no supported install path yet: you build it yourself.
-> The PC build is the logic-check target; Switch builds exist (B61-B64 at the time of writing) and run on hardware and
-> in Ryujinx, with performance still being measured. Expect rough edges.
+> The PC build is the logic-check target; Switch builds run on hardware and in Ryujinx. Expect rough edges.
+
+**Speed is the open problem.** The game targets 30 fps; busy scenes on the console are still below that. The limit is
+usually the game's own render thread (one CPU core), so most of the current work makes that thread do less. Measured
+on one demanding spot, standing still in the Earth prologue (handheld, December 2026):
+
+| Build | fps there | What was added |
+| :--- | :--- | :--- |
+| B81 with its new parts off | 20.5 | |
+| B81 | 22.8 | hidden objects skipped (Umbra), static meshes drawn in groups, the game's second anti-aliasing pass off |
+| B82 | ~25.1 | hidden objects skipped for more kinds of tests (the one clear gain), cheaper draw calls |
+| B83 | ~25.8 | native mesh and material setters and Umbra test boxes: about 1 ms a frame together |
+
+These parts are off by default until they are proven: [the experimental settings](docs/configuration.md#experimental-performance)
+lists them. What else does not work yet is in [Known issues](docs/known-issues.md).
+
+## ⚡ Highlights
+
+<div align="center">
+
+| | Feature | What it does |
+| :---: | :--- | :--- |
+| 🎨 | **Native deko3d renderer** | The game's Direct3D calls drawn by deko3d: no GPU emulation, no Vulkan driver in the NRO |
+| 👁️ | **Umbra occlusion answers** | Objects behind walls are skipped (experimental, off by default): the biggest single speed gain so far |
+| 🔥 | **Hot natives + PGO** | C++ versions of hot guest functions, static meshes drawn in groups, profile-guided builds |
+| 🎮 | **Switch button glyphs** | Xbox button icons and prompts replaced, including the conversation interrupts (LT/RT → ZL/ZR) |
+| 🎯 | **Gyro aiming** | Hold ZL and aim with motion; option rows in *Options → Controller* |
+| 📳 | **Rumble** | The game's vibration on the Switch controllers |
+| 🧬 | **ME2 character import** | Put ME2 saves (PC or Xbox 360) in a folder and use the game's own *Import ME2 Character* |
+| 🖥️ | **Graphics options in the game** | Frame cap, resolution, motion blur and depth of field in *Options → Graphics* |
+| 📴 | **Made for offline play** | Online menu entries hidden, the wait for EA's servers cut short; the main menu's monitors show your own campaign |
+| 💾 | **Switch user saves** | With the NSP forwarder the game saves into the chosen Switch user's save data |
+| 📦 | **DLC and Title Update 6** | DLC packages and the update's files are mounted |
+| 🌍 | **Text languages** | `me3_language`: English, German, French, Spanish, Italian, Japanese, Polish, Russian (what your discs contain) |
+
+</div>
+
+Some of these are switched on in `me3.toml`: [a starting file](docs/configuration.md#a-starting-me3toml).
+
+## 🔧 What we fixed
+
+Problems found in logs, RenderDoc captures and reports from play.
+
+<div align="center">
+
+| | Problem | Cause | Fix |
+| :---: | :--- | :--- | :--- |
+| 🌑 | Black background behind the title screen | A CPU shortcut (denormals flushed to zero) also zeroed small integers copied through float registers, so Umbra hid the scene | exact copies: the scene is back |
+| 👁️ | Everything in view drawn, also behind walls | Umbra's queries were always answered "visible", because the GPU's answer comes too late | answers from earlier frames: **2.8 + 3.8 ms** a frame at the Earth spot (experimental) |
+| 🌫️ | White haze while the camera turns | The motion-blur copies were made 32 times too bright | scale rule of another game switched off for ME3 |
+| 🎞️ | Motion blur stayed after turning it off | The combined post-effect shader has its own blur scale | that scale is zeroed too |
+| 👀 | Eyes visible through closed eyelids (PC) | Colour draws leaned too far towards the camera in depth | a much smaller lean |
+| 🎬 | 3-second freezes at relay and other movies | Movie frames were held back as empty frames | they are shown |
+| 📦 | Shaders missing from DLC and update files | Xbox LZX has no padding byte after odd uncompressed blocks; the standard decoder expects one | the shader scanner reads all of them |
+| 🧬 | Imported Shepard's name shown as squares | ME3 reads the imported first name with its bytes swapped | corrected during the import |
+| 💬 | Paragon interrupt prompt hard to see | The conversation wheel tints it to one flat colour | bright letters on a blue glow |
+
+</div>
+
+## ✅ Supported editions
+
+Palaven is built for the **Xbox 360** release (title ID `4541095D`) with **Title Update 6**. The NRO must be built from
+the same `default.xex` + `default.xexp` you play with.
+
+<div align="center">
+
+| Edition | Base `default.xex` | With TU6 | Status |
+| :--- | :---: | :---: | :--- |
+| The maintainer's two-disc dump (English voices; text in eight languages) | 0.0.0.14 | 0.0.6.14 | ✅ runs on console, in Ryujinx and on PC |
+| Other regional discs | | | ❔ not tested |
+| Without Title Update 6 | 0.0.0.x | | ❌ not supported (TU6 moved every address) |
+
+</div>
+
+`me3.log` names the version at start: `XEX patch applied successfully: base version: 0.0.0.14, new version: 0.0.6.14`.
+
+## 📦 Install
+
+The full guide, with the game files, DLC and Ryujinx, is **[docs/install.md](docs/install.md)**. In short:
+
+1. **Build the NRO and its shader files from your game** ([building](#%EF%B8%8F-building-from-source)). There are no
+   prebuilt downloads.
+2. Copy the game (both discs merged, plus TU6) and the build to `sdmc:/switch/me3-nx/`.
+3. Write a `me3.toml` ([a starting file](docs/configuration.md#a-starting-me3toml)).
+4. Start `me3.nro` **with full memory** (hold **R** while starting a game), or install the
+   [NSP forwarder](docs/forwarder.md), which also unlocks the 4th CPU core and Switch user saves.
+
+```text
+sdmc:/switch/me3-nx/
+  ├── me3.nro                        ← tools/nx/build_switch.sh
+  ├── me3.toml                       ← your settings
+  ├── deko3d_glsl.bin                ← the game's shaders (from your game)
+  ├── deko3d_shaders.bin (+ .idx)    ← precompiled shader variants (from your game)
+  ├── game_root/                     ← your game: both discs merged, TU6's default.xexp
+  ├── update/                        ← the rest of TU6
+  ├── dlc/                           ← your DLC packages
+  └── ME2/                           ← (optional) ME2 saves to import
+```
 
 ## 🛠️ Building from source
 
@@ -54,6 +156,25 @@ You need your own game dump (disc/GoD content, the TU6 package and any DLC). Not
 | Switch build (WSL, devkitPro, deko3d NRO) | `tools/nx/build_switch.sh sync build` |
 | Third-party sources | `tools/fetch_thirdparty.py`, then the diffs in [`patches/`](patches/README.md) |
 
+The outline (the step-by-step guide is **[docs/building.md](docs/building.md)**):
+
+```sh
+# 0. Source and the third-party libraries the repository does not carry
+git clone https://github.com/VibePorter/Palaven.git && cd Palaven
+python tools/fetch_thirdparty.py          # SDK libraries (ReXGlue and its submodules)
+python tools/fetch_app_thirdparty.py      # plume / XenosRecomp submodules
+
+# 1. Windows: your game into assets/game_root (+ TU6's default.xexp), the code generator, the C++ of the game
+powershell -File tools\codegen.ps1 -Flavor optimised
+
+# 2. Windows: the game's shaders (Xenos -> SPIR-V -> GLSL / DKSH)
+powershell -File tools\win\me3_switch_shaders.ps1
+
+# 3. WSL: the Switch NRO (devkitA64), with the exports step 2 printed
+sudo bash tools/nx/setup_wsl.sh
+SHADER_CACHE_CPP=... GLSL_DIR=... DKSH_DIR=... bash tools/nx/build_switch.sh sync build
+```
+
 The Switch deliverable is one folder, `switch/me3-nx/`: `me3.nro`, `me3.toml`, `deko3d_glsl.bin`,
 `deko3d_shaders.bin` and its `.idx`.
 
@@ -61,28 +182,235 @@ The Switch deliverable is one folder, `switch/me3-nx/`: `me3.nro`, `me3.toml`, `
 
 | Path | Contents |
 | :--- | :--- |
-| `app/me3_src/` | ME3-only game hooks (D3D, occlusion queries, raster, perf hooks, stubs) |
+| `app/me3_src/` | ME3-only game hooks (D3D, occlusion, mesh grouping, native render-thread functions, menus, ME2 import) |
 | `app/me2_src/` | shared app code inherited from ME2 (`me2_main.cpp` holds the built-in config defaults for both games) |
 | `app/overrides.toml`, `perf_overrides.toml` | ME3 codegen inputs |
 | `sdk/` | ReXGlue SDK: recompiler, runtime, kernel (BSD-3-Clause) |
-| `tools/`, `tools/me3/` | build, RE and porting scripts |
+| `tools/`, `tools/me3/` | build, RE and porting scripts; `tools/me3/smoke/` = automatic PC test runs |
 | `shaders/`, `config/`, `forwarder/`, `patches/` | shader code, profiles, HOME-menu forwarder, upstream patches |
+
+## 🎮 Controls
+
+The game's Xbox layout maps to the Switch **by letter for A and B** and **by position for X and Y**; with
+`me3_switch_button_icons` the on-screen glyphs follow:
+
+| Switch | Xbox 360 pad | | Switch | Xbox 360 pad |
+| :--- | :--- | --- | :--- | :--- |
+| **A** / **B** | A / B | | **L** / **R** | LB / RB |
+| **Y** (left) | X (left) | | **ZL** / **ZR** | LT / RT (interrupts: ZL / ZR) |
+| **X** (top) | Y (top) | | **+** / **−** | Start / Back |
+| **ZL** + motion | gyro aim (`input_gyro = 1`) | | **L + R + X / Y** | gyro sensitivity up / down |
+
+## ❓ FAQ
+
+<details>
+<summary><b>Where is the download?</b></summary>
+
+There is none, and there will not be one with game content in it. The NRO contains code translated from the game,
+and the shader files are made from the game's shaders, so you build both from your own copy
+([docs/building.md](docs/building.md)).
+</details>
+
+<details>
+<summary><b>Does it run on an unmodified Switch?</b></summary>
+
+No. It is homebrew: you need a console running Atmosphère. The NSP forwarder also needs sigpatches.
+</details>
+
+<details>
+<summary><b>Can I use the PC, PS3, Wii U or Legendary Edition files?</b></summary>
+
+No. Palaven is the Xbox 360 program, and it needs the Xbox 360 discs and Title Update 6. Other versions have
+different program code and data formats.
+</details>
+
+<details>
+<summary><b>Can I bring my Mass Effect 2 Shepard?</b></summary>
+
+Yes, from PC (`.pcsav`) or Xbox 360 (`.xbsav`) ME2 saves: [docs/me2-import.md](docs/me2-import.md). It is confirmed on
+the PC build; console testing is ongoing.
+</details>
+
+<details>
+<summary><b>Can I continue my own Mass Effect 3 save?</b></summary>
+
+There is no ready tool for it yet. The port reads the Xbox 360 save format (`.xbsav`); PC saves would have to be
+converted first.
+</details>
+
+<details>
+<summary><b>Does multiplayer work?</b></summary>
+
+No. EA's services and Xbox LIVE do not exist here. The campaign is the target, and the online menu entries can be
+hidden ([docs/configuration.md](docs/configuration.md)).
+</details>
+
+<details>
+<summary><b>Is it full speed?</b></summary>
+
+Not everywhere: see [Status](#-status). Quieter places run at or near 30 fps, busy ones do not yet. A higher CPU clock
+helps partly, GPU and memory clocks hardly.
+</details>
+
+<details>
+<summary><b>Should I play in Ryujinx?</b></summary>
+
+Ryujinx is for testing and debugging; the console is the target. It needs a few extra settings
+([docs/install.md](docs/install.md#ryujinx)).
+</details>
+
+## 🩺 Troubleshooting
+
+| What you see | What to check |
+| :--- | :--- |
+| The game closes at start, the log says `no title update folder` | `update/` is missing next to `game_root/` ([install.md](docs/install.md)) |
+| It does not start from the album | not enough memory there: hold **R** while starting a game, or use the forwarder |
+| Ryujinx crashes at start | the Ryujinx lines are missing from its `me3.toml` ([install.md](docs/install.md#ryujinx)) |
+| Doors or objects missing in Ryujinx | `me3_occlusion_queries = false` there, and the Umbra settings off |
+| Short stalls when something new appears | `deko3d_shaders.bin` or its `.idx` is missing, old or only the small default one ([building.md](docs/building.md#6-the-switch-nro-wsl)) |
+| Anything else | [known issues](docs/known-issues.md), then [what to attach to a report](docs/debugging.md#before-reporting-an-issue) |
+
+## 🧭 What is next
+
+- **Speed:** less work for the game's render thread, until the busy places hold 30 fps.
+- **Freezes** of several seconds: find the cause.
+- **Story blockers** reported by a tester, such as the last run in London ([known issues](docs/known-issues.md#game)).
+- **Settings profiles** made for ME3, and a build from a fresh clone, step by step.
+
+## 📜 How it came together
+
+Dates are 2026.
+
+- **10 Dec:** the port starts from Lazarus's tree. ME3's program is translated, moves to **Title Update 6** the same day
+  and runs on the PC.
+- **12-13 Dec:** the first Switch builds: the title screen in Ryujinx, then in game on a real Switch, 18-30 fps at 720p.
+  The black title background and the white haze are fixed.
+- **14-15 Dec:** optimised code generation and native functions, about twenty builds in two days.
+- **16-18 Dec:** Switch glyphs, gyro rows, graphics options, offline menus, language choice, and the **ME2 import**.
+- **19 Dec:** profile-guided (PGO) builds.
+- **20 Dec:** the port becomes public as **Palaven**.
+- **22 Dec:** the game's render thread in the cross-hairs: Umbra answers and mesh groups take the test spot in the Earth
+  prologue from 20.5 to about 26 fps.
 
 ## 📚 Documentation
 
-- [Installing](docs/install.md): the SD card, TU6, DLC, Ryujinx
-- [Configuration](docs/configuration.md): `me3.toml`
-- [ME2 import](docs/me2-import.md): bringing your ME2 Shepard
-- [Known issues](docs/known-issues.md)
-- [Building](docs/building.md), [architecture](docs/architecture.md), [debugging](docs/debugging.md),
-  [measuring](docs/measuring.md), [PGO](docs/pgo.md), [forwarder](docs/forwarder.md)
+| Guide | |
+| :--- | :--- |
+| [install.md](docs/install.md) | SD card layout, game files, TU6, DLC, Ryujinx |
+| [building.md](docs/building.md) | Everything from your discs to the NRO |
+| [configuration.md](docs/configuration.md) | `me3.toml` and the settings worth knowing |
+| [me2-import.md](docs/me2-import.md) | Importing a Mass Effect 2 Shepard |
+| [forwarder.md](docs/forwarder.md) | The HOME-menu NSP: 4th core, user saves |
+| [known-issues.md](docs/known-issues.md) | What does not work yet |
+| [architecture.md](docs/architecture.md) | How the port works, folder by folder |
+| [measuring.md](docs/measuring.md) | The performance report, A/B tests, automatic PC test runs |
+| [debugging.md](docs/debugging.md) | Logs, crash stacks, Ryujinx |
+| [pgo.md](docs/pgo.md) | Profile-guided builds |
 
 ## 🙏 Credits
 
-Palaven stands on [Lazarus](https://github.com/VibePorter/Lazarus), [mgr-nx-deko](https://github.com/tuancapoo/mgr-nx-deko)
-(tuancapoo), the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk), [plume](https://github.com/renderbag/plume),
-XenosRecomp and the other projects in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
-[UPSTREAM_SA2_NOTICES.md](UPSTREAM_SA2_NOTICES.md).
+Palaven stands on the work of many people, most of it through Lazarus. Licenses and the exact files each project contributed:
+**[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** and **[UPSTREAM_SA2_NOTICES.md](UPSTREAM_SA2_NOTICES.md)**.
 
-*Mass Effect* is a trademark of Electronic Arts / BioWare. This project is unaffiliated and ships no game content.
-Licensed GPL-3.0; `sdk/` is BSD-3-Clause, `shaders/` MIT.
+**The ports this one grew from**
+
+- **[Lazarus](https://github.com/VibePorter/Lazarus)** (Mass Effect 2): the tree Palaven started from
+- **[mgr-nx-deko](https://github.com/tuancapoo/mgr-nx-deko)** by tuancapoo: the tree Lazarus started from (the deko3d
+  build, Renut retargeted to another game, the tooling around it)
+- **[sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx)** by ChanseyIsTheBest: the renderer integration, the
+  application structure and most of the build and analysis scripts
+- **banjo-nx** by ChanseyIsTheBest (Banjo-Kazooie: Nuts & Bolts): Renut's deko3d tuning, plume's deko3d back end, the
+  device layout Renut was written for
+- **[reNut](https://github.com/masterspike52/reNut)** by masterspike52: the Direct3D-level renderer itself
+- **[masseffect-nx](https://github.com/nebadasSwifty/masseffect-nx)** by NebadasSwifty: the Mass Effect recompilation
+  base, the native renderer, the shader scanner, the CPU enhancement and native-function framework
+- **[nfsmw-nx](https://github.com/StevensND/nfsmw-nx)** by StevensND: the SDK's Horizon (Switch) layer, the profiling
+  and PGO method, the toolchain file and several scripts
+- **[NFSMW Recompiled](https://github.com/madelrandel-blip/NFSMW-Recompiled)** by madelrandel-blip: the recompilation
+  project the ports above started from
+
+**Ports we learned from and borrowed fixes from**
+
+- **[renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base)** by ChanseyIsTheBest: many
+  renderer, SDK and code generator changes, ported one by one for ME3
+- **[mp3-nx](https://github.com/VasilkovND/mp3-nx)** by VasilkovND: XMA and package-reading fixes, call traces for
+  unregistered functions
+- **[mirrorsedge-nx](https://github.com/etonedemid/mirrorsedge-nx)** by etonedemid: the `NtOpenFile` fix
+- **[watchdogs-nx](https://github.com/BanhMi93P/watchdogs-nx)** by BanhMi93P: a deko3d option, by way of the ultimate base
+- **[Blume](https://github.com/VibePorter/Blume)** (Watch Dogs): DLC used in place, command-line fixes
+- **[Mass Effect Cinnamon](https://github.com/jvankooo/masseffect-cinnamon)** by jvankooo: gyro aiming, and the
+  layout of Lazarus's README, which this one follows
+- **[naruto-rise-of-a-ninja-nx](https://github.com/malinkin-s/naruto-rise-of-a-ninja-nx)** by malinkin-s: plume bind
+  caches, draw batching, record-worker findings
+- **[mk9-nx](https://github.com/Thorhax/mk9-nx)** by Thorhax: performance ideas (critical-section spinning, heap and deko3d memory tuning)
+- **[ds2-nx](https://github.com/VasilkovND/ds2-nx)** by VasilkovND: XMA wake-up and thread yield fixes in the SDK
+- **[Silent Hill: Downpour Switch](https://github.com/fungalspores/silent-hill-downpour-switch)** by fungalspores: the
+  first (NVK) attempt's app layer
+- **[prototype-switch](https://github.com/fungalspores/prototype-switch)** by fungalspores: the NSP forwarder packer and
+  the codegen preparation step
+- **sasrt-nx**, **futari-nx**, **peggle2-nx** and **UnleashedRecomp-NX**: post-codegen passes, the frame latency
+  probe, the HLSL front end and plume's Switch changes, as they reached us through sa2-nx and banjo-nx
+
+**Recompilation and runtime**
+
+- **[ReXGlue SDK](https://github.com/rexglue/rexglue-sdk)** by Tom Clay and contributors: the code generator and
+  runtime
+- **[Xenia](https://xenia.jp)** by Ben Vanik and the Xenia contributors, and
+  **[xenia-canary](https://github.com/xenia-canary/xenia-canary)**: the Xbox 360 kernel and GPU knowledge in the SDK,
+  and the GPU fixes ported from canary
+- **[libnx](https://github.com/switchbrew/libnx)** (switchbrew) and **[devkitPro](https://devkitpro.org)**
+  (devkitA64, newlib, the Switch portlibs)
+- **[FFmpeg](https://ffmpeg.org)**: XMA and WMA audio decoding; **[libmspack](https://www.cabextract.org.uk/libmspack/)**
+  by Stuart Caie: LZX decompression
+
+**Graphics and shaders**
+
+- **[plume](https://github.com/renderbag/plume)** by renderbag and contributors: the graphics API layer
+  (deko3d, Vulkan, D3D12)
+- **[deko3d](https://github.com/devkitPro/deko3d)** and **[uam](https://github.com/devkitPro/uam)** by fincs, with
+  SwitchWakerHD's patches; Mesa's nouveau compiler inside uam
+- **[XenosRecomp](https://github.com/hedge-dev/XenosRecomp)** by hedge-dev and contributors (and the reblue fork):
+  Xenos shaders to HLSL / SPIR-V; **[UnleashedRecomp](https://github.com/hedge-dev/UnleashedRecomp)**, where much of
+  this toolchain began
+- **[DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler)** (Microsoft, via
+  [dxc-bin](https://github.com/renderbag/dxc-bin)), **[SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross)**,
+  **[glslang](https://github.com/KhronosGroup/glslang)**, **[SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools)**
+  and **[SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers)** (Khronos)
+- **[smol-v](https://github.com/aras-p/smol-v)** by Aras Pranckevičius: SPIR-V compression
+- **[FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR)** (AMD FidelityFX) and **FXAA 3.11** (NVIDIA): the final
+  upscale and anti-aliasing
+- **[Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers)**,
+  **[volk](https://github.com/zeux/volk)** by Arseny Kapoulkine,
+  **[Vulkan Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator)** and
+  **[D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator)** (AMD GPUOpen): the PC
+  build's graphics back ends
+
+**Libraries**
+
+- **[fmt](https://github.com/fmtlib/fmt)**, **[spdlog](https://github.com/gabime/spdlog)**,
+  **[toml++](https://github.com/marzer/tomlplusplus)**, **[CLI11](https://github.com/CLIUtils/CLI11)**,
+  **[utfcpp](https://github.com/nemtrif/utfcpp)**
+- **[xxHash](https://github.com/Cyan4973/xxHash)** by Yann Collet, **[Zstandard](https://github.com/facebook/zstd)**
+  (Meta), **[SIMDe](https://github.com/simd-everywhere/simde)**, **[o1heap](https://github.com/pavel-kirienko/o1heap)**
+  by Pavel Kirienko
+- **[Dear ImGui](https://github.com/ocornut/imgui)** by Omar Cornut, **[stb](https://github.com/nothings/stb)** by
+  Sean Barrett (PNG decoding)
+- **[aes_128](https://github.com/openluopworld/aes_128)** by LuoPeng, **[tiny-AES-c](https://github.com/kokke/tiny-AES-c)**,
+  disruptorplus, the RenderDoc API header, and the PowerPC disassembler shipped with ReXGlue
+- PC build and tests only: **[SDL3](https://www.libsdl.org)**, **[MoltenVK](https://github.com/KhronosGroup/MoltenVK)**,
+  the Vulkan loader, **[Catch2](https://github.com/catchorg/Catch2)**
+
+**Tools and know-how**
+
+- **[Gibbed.MassEffect2](https://github.com/gibbed/Gibbed.MassEffect2)** by Rick (gibbed): the save format behind
+  the ME2 import
+- **[Forwarder-Mod](https://github.com/Skywalker25/Forwarder-Mod)** (nx-hbloader authors): the NSP forwarder's loader
+- **Ryujinx** and **Eden**: testing without a console; **[RenderDoc](https://renderdoc.org)** by Baldur Karlsson: frame captures on the PC build
+- **[Atmosphère](https://github.com/Atmosphere-NX/Atmosphere)**: running homebrew on the console
+
+## ⚖️ Legal
+
+Palaven is an unofficial fan project, not affiliated with or endorsed by BioWare, Electronic Arts, Microsoft or
+Nintendo. *Mass Effect* is a trademark of EA International (Studio and Publishing) Ltd. You need your own legally
+obtained copy of the game. The port's own code is GPL-3.0 ([LICENSE](LICENSE)); the SDK is BSD-3-Clause, `shaders/` is
+MIT, and the third-party parts keep their licenses ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).

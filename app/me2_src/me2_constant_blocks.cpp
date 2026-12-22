@@ -33,6 +33,17 @@ REXCVAR_DEFINE_BOOL(me2_shader_constant_blocks, true, "ME2",
 REXCVAR_DEFINE_INT32(me2_shader_constant_blocks_log, 0, "ME2",
                      "Diagnostic: log the constant block tables of the first N distinct shaders ([me2-cblocks])");
 
+#if defined(PORT_ME3)
+REXCVAR_DEFINE_BOOL(me3_blocks_skip_same, false, "ME3/Performance",
+                    "A bound shader's constant block that the device already holds is not written and marked again at each "
+                    "draw, so the draw does not copy and upload it again. A/B 231")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace banjo::renut_gpu {
+bool Me3AbTargetOn(int target);
+}
+void Me3StaticReplayBlock(uint32_t device, uint32_t at, uint32_t bytes);  // me3_static_replay.cpp
+#endif
+
 namespace {
 #if defined(PORT_ME3)
 // ME3 (2026-12-10): XDK 20764's device (out/d3d/me3_device_layout.txt). Its shader flush sub_82E94960 calls the table
@@ -101,6 +112,14 @@ void LoadConstantBlocks(uint8_t* base, uint32_t device, uint32_t shader, uint32_
                   offset, from, Load32(base, from), Load32(base, from + 4), Load32(base, from + 8),
                   Load32(base, from + 12));
     if (reg >= kFloatRegisters || reg + regs > kFloatRegisters) continue;
+#if defined(PORT_ME3)
+    Me3StaticReplayBlock(device, kDeviceFloatConstants + reg * 16, count * 4);
+    // Equal bytes reached the renderer when they were written, or their group is still marked (as me3_constants_skip_same).
+    static const bool skip_same = REXCVAR_GET(me3_blocks_skip_same);
+    if (skip_same && banjo::renut_gpu::Me3AbTargetOn(231) &&
+        !std::memcmp(base + device + kDeviceFloatConstants + reg * 16, base + from, count * 4))
+      continue;
+#endif
     std::memcpy(base + device + kDeviceFloatConstants + reg * 16, base + from, count * 4);
     MarkPending(base, device, reg, regs);
   }

@@ -54,6 +54,7 @@
 
 #include <fmt/format.h>
 
+REXCVAR_DECLARE(bool, me3_light_shadow_count);
 REXCVAR_DEFINE_BOOL(me3_relink_skip_same, true, "ME3",
                     "Skip a primitive transform update (remove from and add to the scene, every light tested again) "
                     "whose transform, determinant and bounds equal the primitive's current ones")
@@ -235,6 +236,12 @@ const LightSettings& LightCfg() {
   return s;
 }
 
+// ME3 (2026-12-22), me3_light_shadow_count: what grouping (as me3_base_batch) could win at most, by info kind and list.
+struct LinkCount {
+  uint64_t links = 0, meshes = 0, followers = 0;  // links with a visible mesh; followers: all but the first of a link
+};
+LinkCount g_link_count[4][4];
+
 struct LightStats {
   uint64_t passes = 0, dyn_kept = 0, dyn_left = 0, st_visible = 0, st_left = 0, st_elements = 0;
   uint64_t no_getter = 0, bad_info = 0, frames0 = 0;
@@ -296,13 +303,24 @@ void LightReport(bool on) {
               g_ls.passes / f, g_ls.dyn_kept / f, g_ls.dyn_left / f, pct(g_ls.dyn_left, g_ls.dyn_kept + g_ls.dyn_left),
               g_ls.st_visible / f, g_ls.st_left / f, pct(g_ls.st_left, g_ls.st_visible), g_ls.st_elements / f,
               g_ls.no_getter, g_ls.bad_info, on ? "on" : "off (A/B)");
+  for (int kind = 0; REXCVAR_GET(me3_light_shadow_count) && kind < 4; ++kind)
+    for (int k = 0; k < 4; ++k) {
+      const LinkCount& c = g_link_count[kind][k];
+      if (c.links)
+        REXLOG_INFO("[light-links] kind {:08X} list {}: a frame {:.1f} links, {:.1f} meshes, {:.1f} could follow another at "
+                    "most = {:.1f} %",
+                    kInfoDispatch[kind], k, double(c.links) / f, double(c.meshes) / f, double(c.followers) / f,
+                    pct(c.followers, c.meshes));
+      g_link_count[kind][k] = {};
+    }
   g_ls = LightStats{};
   g_ls.start = now;
   g_ls.frames0 = Frames();
 }
 
 // Clears the bits of the small visible static meshes of one light's draw lists in one view's two maps.
-void MaskStatic(uint8_t* base, uint32_t info, uint32_t view, const float cam[3], float factor, float max_radius) {
+void MaskStatic(uint8_t* base, uint32_t info, uint32_t view, const float cam[3], float factor, float max_radius,
+                size_t kind) {
   for (uint32_t set = 0; set < 2; ++set) {
     const uint32_t map = view + (set ? 0x598u : 0x4F0u);
     const uint32_t heap = L32(base, map + 0x10);
@@ -331,16 +349,26 @@ void MaskStatic(uint8_t* base, uint32_t info, uint32_t view, const float cam[3],
           continue;
         }
         g_ls.st_elements += uint64_t(ne);
+        uint32_t drawn = 0;
         for (int32_t i = 0; i < ne; ++i) {
           const uint32_t e = els + 8 * uint32_t(i);
           const uint32_t wva = words + L32(base, e) * 4u, mask = L32(base, e + 4);
           if (!GuestOk(wva) || !(L32(base, wva) & mask)) continue;
           ++g_ls.st_visible;
           const uint32_t mesh = L32(base, refs + ref_stride * uint32_t(i) + ref_mesh);
-          if (!GuestOk(mesh) || !Small(base, L32(base, mesh + 0xE8), cam, factor, max_radius)) continue;
+          if (!GuestOk(mesh) || !Small(base, L32(base, mesh + 0xE8), cam, factor, max_radius)) {
+            ++drawn;
+            continue;
+          }
           S32(base, wva, L32(base, wva) & ~mask);
           t_bits.push_back({wva, mask});
           ++g_ls.st_left;
+        }
+        if (drawn) {
+          LinkCount& c = g_link_count[kind][k];
+          ++c.links;
+          c.meshes += drawn;
+          c.followers += drawn - 1;
         }
       }
     }
@@ -373,11 +401,13 @@ REX_HOOK_RAW(sub_829EA728) {
     if (getter_k < 0) ++g_ls.no_getter;
   }
   uint32_t info = 0;
+  size_t kind = 0;
   if (getter_k >= 0) {
     info = light + uint32_t(getter_k) + dpg * 0x244u;
     const uint32_t ivt = L32(base, info);
     const uint32_t disp = GuestOk(ivt) ? L32(base, ivt) : 0;
-    if (std::find(std::begin(kInfoDispatch), std::end(kInfoDispatch), disp) == std::end(kInfoDispatch)) {
+    kind = size_t(std::find(std::begin(kInfoDispatch), std::end(kInfoDispatch), disp) - std::begin(kInfoDispatch));
+    if (kind == std::size(kInfoDispatch)) {
       ++g_ls.bad_info;
       info = 0;
     }
@@ -417,7 +447,7 @@ REX_HOOK_RAW(sub_829EA728) {
       }
     }
     // Static meshes.
-    if (info) MaskStatic(base, info, view, cam, factor, cfg.max_radius);
+    if (info) MaskStatic(base, info, view, cam, factor, cfg.max_radius, kind);
   }
   __imp__sub_829EA728(ctx, base);
   for (const ListSave& s : t_lists) {
@@ -538,7 +568,14 @@ namespace banjo::renut_gpu {
 bool Me3NativeConstantsAbOn();  // banjo_renut_tuning.cpp
 }
 
+// ME3 (2026-12-22): me3_static_replay.cpp's compare mode notes the uploads of a static mesh's setup (off: one TLS load).
+void Me3StaticReplayConstants(bool pixel, const PPCContext& ctx, const uint8_t* base);
+bool Me3StaticReplayRecording();
+#include "me3_native_setters.h"  // Me3SetterCensus
+
 REX_HOOK_RAW(sub_82E89FD0) {
+  if (Me3StaticReplayRecording()) [[unlikely]] Me3StaticReplayConstants(false, ctx, base);
+  Me3SetterCensus census(kMe3CensusVs, base, 0x780 + 16 * (ctx.r4.u32 & 0xFF), 16 * ctx.r6.u32);
   static const bool enabled = REXCVAR_GET(me3_native_constants);
   if (!enabled || !banjo::renut_gpu::Me3NativeConstantsAbOn() || !sa2::hot::d3d_constants::Upload(ctx, base, 120, 0)) {
     __imp__sub_82E89FD0(ctx, base);
@@ -548,6 +585,8 @@ REX_HOOK_RAW(sub_82E89FD0) {
 }
 
 REX_HOOK_RAW(sub_82E8A0A8) {
+  if (Me3StaticReplayRecording()) [[unlikely]] Me3StaticReplayConstants(true, ctx, base);
+  Me3SetterCensus census(kMe3CensusPs, base, 0x1780 + 16 * (ctx.r4.u32 & 0xFF), 16 * ctx.r6.u32);
   static const bool enabled = REXCVAR_GET(me3_native_constants);
   if (!enabled || !banjo::renut_gpu::Me3NativeConstantsAbOn() || !sa2::hot::d3d_constants::Upload(ctx, base, 376, 8)) {
     __imp__sub_82E8A0A8(ctx, base);

@@ -288,6 +288,7 @@ bool DeltaMultiLoadOn();
 // ME3 (2026-12-14, #754): false in the off half of the in-run A/B target 187 (me3_native_constants).
 bool Me3NativeConstantsAbOn();
 bool Me3RingShortDrawAbOn();
+bool Me3AbTargetOn(int target);  // ME3 (2026-12-22)
 bool Me3DeltaSelectiveAbOn();
 bool Me3CapturePoolSplitAbOn();  // ME3 (2026-12-14): false in the off half of A/B 194 (queued.cpp's CapturePool)
 // (banjo_late_input_gpu removed 2026-10-20: false slack where frames just hold their rate, banjo-nx's console runs.)

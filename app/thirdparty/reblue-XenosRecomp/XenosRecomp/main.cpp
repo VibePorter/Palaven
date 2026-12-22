@@ -50,8 +50,114 @@ struct RecompiledShader
     std::vector<ShaderRecompiler::VertexInput> vertexInputs;
     // The file (and container index) the shader came from, naming its HLSL dump.
     std::string sourceName;
+    bool instanced = false;  // ME3 (me3_instancing): the copy whose world matrix is per instance
 #endif
 };
+
+#ifdef RENUT_RECOMP
+// ME3 (2026-12-22, me3_instancing): the depth prepass's position-only vertex shaders get a second table entry whose world
+// matrix (c6-c9) comes from c16 + 4 * instance, so the renderer draws copies of one mesh in one call (render/draw.cpp,
+// InstancedShader; the hash rule and the registers are shared with it). The same text otherwise, in the same order: the
+// depth must be the plain shader's bit for bit. The plain entries do not change.
+static constexpr XXH64_hash_t kInstancedShaders[] = {0x1B61ECAE74CF40EBull, 0x462FEFAE0F02A150ull,
+    // The main colour pass's static meshes with baked light per vertex (me3_instancing_base): MakeInstancedLightMap.
+    0x17BBF501E5ABEC24ull, 0x2D905B7A6CDE4D55ull, 0x2EAE0232C6EF1199ull,
+    0x4BBF07313D482C6Dull, 0x5A43B2360A959BC3ull, 0x5F8F7F504B3A39D1ull,
+    0x7EDB927E64EC094Cull, 0x910F3D9C00CC1584ull, 0xAEC3AB2AE3E9C510ull,
+    0xAFF4F8FBC54821CEull, 0xCA824CC935B71DF9ull, 0xE982A27466BD6BFCull,
+    0xEDE3F085837B066Bull, 0xFECFDFC8975AB327ull,
+};
+static constexpr XXH64_hash_t kInstancedHashXor = 0x4D4533494E535431ull;
+// The colour pass's: c6-c14 (world matrix, world to local, light map scales) come from c16 + 9 * instance, and the two
+// light map values (TEXCOORD5 and 6, a stream of the mesh's own) are read from memory at the copy's offset, 256 * the w of its
+// c10 (a word no shader of the list reads). The host's converted vertices: two BGRA words for the shaders with two colours
+// (scales c13 and c14), a BGRA word and four floats for those with a colour and the light's direction (one scale).
+// floatConstants[0] bit 15 names the second kind; InstanceLightMaps::Open checks the stream's layout against it.
+static bool MakeInstancedLightMap(ShaderRecompiler& recompiler, size_t main)
+{
+    std::string& out = recompiler.out;
+    constexpr uint32_t kShared = 0x1Fu, kOwn = 0x3FC0u, kOwnMaybe = 0x4000u;  // c0-c4; c6-c13; c14
+    for (uint32_t w = 0; w < 8; ++w)
+        if ((recompiler.floatConstants[w] & ~(w == 0 ? kOwnMaybe : w == 7 ? 0xF0000000u : 0u)) != (w == 0 ? kShared | kOwn : 0u))
+            return false;
+    if (recompiler.vertexFetchMemoryMask)
+        return false;
+    for (const auto& literal : recompiler.cbufLiterals)  // past the copies' registers (the renderer writes them last)
+        if (literal[0] < 250)
+            return false;
+    // Two colours are decoded with a log2 a component each, a colour and a direction with the colour's three.
+    size_t logs = 0;
+    for (size_t at = out.find("log2(abs(", main); at != std::string::npos; at = out.find("log2(abs(", at + 1))
+        ++logs;
+    if (logs != 3 && logs != 6)
+        return false;
+    const bool direction = logs == 3;
+    for (int reg = 6; reg <= 14; ++reg)
+    {
+        const std::string from = fmt::format("g_C({})", reg), to = fmt::format("renutInstanceC({}u)", reg - 6);
+        for (size_t at = out.find(from, main); at != std::string::npos; at = out.find(from, at + to.size()))
+        {
+            const size_t dot = at + from.size(), end = out.find_first_not_of("xyzw", dot + 1);
+            if (out[dot] != '.' || (reg >= 10 && reg <= 12 && out.substr(dot, end - dot).find('w') != std::string::npos))
+                return false;
+            out.replace(at, from.size(), to);
+        }
+    }
+    for (int i = 0; i < 2; ++i)
+    {
+        const std::string from = fmt::format("= iTexCoord{}.xyz;", 5 + i);
+        const size_t at = out.find(from, main);
+        if (at == std::string::npos || out.find(from, at + 1) != std::string::npos)
+            return false;
+        out.replace(at, from.size(), fmt::format("= renutInstance{}(iVertexId, renutInstanceC(4u).w);", i == 0 ? "Light" : direction ? "Direction" : "Light2"));
+    }
+    out.insert(main + 1, "#ifdef __spirv__\n#define renutInstanceC(R) g_UboVertex.v[16u + iInstanceId * 9u + (R)]\n#else\n"
+                         "#define renutInstanceC(R) g_C(16u + iInstanceId * 9u + (R))\n#endif\n"
+                         "float3 renutInstanceColour(uint w)\n{\n"
+                         "\treturn float3((w >> 16) & 0xFFu, (w >> 8) & 0xFFu, w & 0xFFu) / 255.0;\n}\n");
+    out.insert(out.rfind("\nvoid main(") + 1, direction
+        ? "float3 renutInstanceLight(uint vertex, float at)\n{\n"
+          "\treturn renutInstanceColour(loadVertexFetchData(uint(at) * 256u + vertex * 20u));\n}\n"
+          "float3 renutInstanceDirection(uint vertex, float at)\n{\n\tconst uint a = uint(at) * 256u + vertex * 20u;\n"
+          "\treturn asfloat(uint3(loadVertexFetchData(a + 4u), loadVertexFetchData(a + 8u), loadVertexFetchData(a + 12u)));\n}\n"
+        : "float3 renutInstanceLight(uint vertex, float at)\n{\n"
+          "\treturn renutInstanceColour(loadVertexFetchData(uint(at) * 256u + vertex * 8u));\n}\n"
+          "float3 renutInstanceLight2(uint vertex, float at)\n{\n"
+          "\treturn renutInstanceColour(loadVertexFetchData(uint(at) * 256u + vertex * 8u + 4u));\n}\n");
+    recompiler.floatConstants[0] = direction ? 0xFFFF801Fu : 0xFFFF001Fu;
+    for (uint32_t w = 1; w < 8; ++w)
+        recompiler.floatConstants[w] = ~0u;
+    return true;
+}
+static bool MakeInstanced(ShaderRecompiler& recompiler)
+{
+    std::string& out = recompiler.out;
+    const size_t main = out.rfind("\nvoid main(");
+    if (main == std::string::npos)
+        return false;
+    if (recompiler.floatConstants[0] & 0x3C00u)
+        return MakeInstancedLightMap(recompiler, main);
+    if (!recompiler.cbufLiterals.empty())
+        return false;
+    for (uint32_t w = 0; w < 8; ++w)  // c0-c3 and c6-c9, nothing else
+        if (recompiler.floatConstants[w] != (w == 0 ? 0x3CFu : 0u))
+            return false;
+    for (int reg = 6; reg <= 9; ++reg)
+    {
+        const std::string from = fmt::format("g_C({})", reg), to = fmt::format("renutInstanceC({}u)", reg - 6);
+        const size_t at = out.find(from, main);
+        if (at == std::string::npos || out.find(from, at + 1) != std::string::npos)
+            return false;
+        out.replace(at, from.size(), to);
+    }
+    out.insert(main + 1, "#ifdef __spirv__\n#define renutInstanceC(R) g_UboVertex.v[16u + iInstanceId * 4u + (R)]\n#else\n"
+                         "#define renutInstanceC(R) g_C(16u + iInstanceId * 4u + (R))\n#endif\n");
+    recompiler.floatConstants[0] = 0xFFFF000Fu;
+    for (uint32_t w = 1; w < 8; ++w)
+        recompiler.floatConstants[w] = ~0u;
+    return true;
+}
+#endif
 
 // Per-shader recompile failures, collected from the parallel loop and reported before exit.
 struct ShaderFailure
@@ -239,6 +345,17 @@ int main(int argc, char** argv)
 #ifdef RENUT_RECOMP
         if (!hlslDumpDir.empty())
             std::filesystem::create_directories(hlslDumpDir);
+        for (const XXH64_hash_t hash : kInstancedShaders)
+        {
+            const auto it = shaders.find(hash);
+            if (it == shaders.end())
+                continue;
+            RecompiledShader copy;
+            copy.data = it->second.data;
+            copy.sourceName = it->second.sourceName + ".inst";
+            copy.instanced = true;
+            shaders.emplace(hash ^ kInstancedHashXor, std::move(copy));
+        }
 #endif
 
         std::atomic<uint32_t> progress = 0;
@@ -266,6 +383,13 @@ int main(int argc, char** argv)
                     return;
                 }
 
+#ifdef RENUT_RECOMP
+                if (shader.instanced && !MakeInstanced(recompiler))
+                {
+                    recordFailure("me3_instancing: not the shader the copy was written for");
+                    return;
+                }
+#endif
                 shader.specConstantsMask = recompiler.specConstantsMask;
 #ifdef RENUT_RECOMP
                 shader.vertexFetchMemoryMask = recompiler.vertexFetchMemoryMask;

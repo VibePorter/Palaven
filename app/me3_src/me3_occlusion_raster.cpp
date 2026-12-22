@@ -180,6 +180,12 @@ bool Me3RasterLateLodOn();
 }
 uint64_t Me3QuerySerial();
 bool Me3RasterCutWindow();
+// ME3 (2026-12-22, me3_umbra_latent; me3_occlusion_queries.cpp): command 5's batches planned before the original (its
+// skipped tests taken out: returns the tests left) and put back / noted after it.
+bool Me3UmbraLatentOn();
+bool Me3UmbraLatentLive();  // latent answers live this half: command 6's kick counter cleared (no forced kick)
+uint32_t Me3UmbraLatentBefore(uint8_t* base, uint32_t commander, uint32_t recs, uint32_t n, bool allow_skip);
+void Me3UmbraLatentAfter(uint8_t* base, uint32_t commander, uint64_t before);
 
 bool Me3SkipUmbraView();
 
@@ -2360,6 +2366,7 @@ REX_HOOK_RAW(sub_82FF46B0) {
 // Command 5 (r3 = the commander): every test answered on the CPU; the original issues them (mode 1) or not (mode 2:
 // no Issue, no test box, no kick count; the depth flush sub_82AC3D10 before it still runs).
 REX_EXTERN(__imp__sub_82AC4760);
+bool Me3NativeUmbraTests(PPCContext& ctx, uint8_t* base);  // me3_native_umbra_tests.cpp; false: nothing done
 REX_HOOK_RAW(sub_82AC4760) {
   const int mode = Mode();
   if (!mode) {
@@ -2371,7 +2378,20 @@ REX_HOOK_RAW(sub_82AC4760) {
         return;
       }
     }
-    __imp__sub_82AC4760(ctx, base);
+    // ME3 (2026-12-22, me3_umbra_latent): the batch's tests keyed for latent answers; with me3_umbra_retest_* /
+    // me3_umbra_cpu 2 the tests they answer are taken out of the batch for the original (none left: not called, as A/B
+    // 190 does) and put back after it, before command 6.
+    if (Me3UmbraLatentOn()) {
+      const uint32_t commander = ctx.r3.u32;
+      const uint64_t before = Me3QuerySerial();
+      uint32_t n = 0, records = 0;
+      const bool ok = Batch(base, commander, 0x118C, kIssueStride, n, records);
+      const uint32_t kept = ok ? Me3UmbraLatentBefore(base, commander, records, n, true) : n;
+      if (!ok || n == 0 || (kept && !Me3NativeUmbraTests(ctx, base))) __imp__sub_82AC4760(ctx, base);
+      if (ok) Me3UmbraLatentAfter(base, commander, before);
+      return;
+    }
+    if (!Me3NativeUmbraTests(ctx, base)) __imp__sub_82AC4760(ctx, base);
     return;
   }
   NoteThread(base, kSiteIssue);
@@ -2379,9 +2399,16 @@ REX_HOOK_RAW(sub_82AC4760) {
   IssueBatch(base, ctx.r3.u32, boxes);
   if (mode == 1) {
     static const bool audit = REXCVAR_GET(me3_occlusion_audit);
-    const auto before = audit ? Me3QuerySerial() : 0;
+    const auto before = audit || Me3UmbraLatentOn() ? Me3QuerySerial() : 0;
     const auto commander = ctx.r3.u32;
+    bool latent = false;
+    if (Me3UmbraLatentOn()) {  // ME3 (2026-12-22, me3_umbra_latent): mode 1 issues the tests too (no skips here)
+      uint32_t n = 0, records = 0;
+      latent = Batch(base, commander, 0x118C, kIssueStride, n, records);
+      if (latent) Me3UmbraLatentBefore(base, commander, records, n, false);
+    }
     __imp__sub_82AC4760(ctx, base);
+    if (latent) Me3UmbraLatentAfter(base, commander, before);
     if (audit) {
       uint32_t n = 0, records = 0;
       if (!Batch(base, commander, 0x118C, kIssueStride, n, records)) return;
@@ -2410,6 +2437,10 @@ REX_HOOK_RAW(sub_82AC4970) {
   if (!mode) {
     RestoreSkip restore;
     t_skip.reading = t_skip.issued_skip && t_skip.commander == ctx.r3.u32;
+    // ME3 (2026-12-22, me3_umbra_latent 2): Lazarus's "no forced kick": the reads never wait for this batch's counts,
+    // so command 6's prologue (82AC497C: [commander+0x6C] != 0 -> KickOff) has nothing to hand the GPU early.
+    if (Me3UmbraLatentLive() && Readable(ctx.r3.u32, 0x70))
+      *reinterpret_cast<uint32_t*>(base + ctx.r3.u32 + 0x6C) = 0;
     __imp__sub_82AC4970(ctx, base);
     return;
   }

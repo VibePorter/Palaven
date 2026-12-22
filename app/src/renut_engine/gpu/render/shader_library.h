@@ -18,6 +18,9 @@ namespace renut::gpu {
 uint64_t HashShaderContainer(const uint8_t *container);
 
 const ShaderCacheEntry *FindShaderEntry(uint64_t hash);
+// ME3 (2026-12-22, me3_instancing): the shader's copy with a world matrix per instance (XenosRecomp main.cpp,
+// kInstancedShaders); nullptr for a shader without one. floatConstants[0] tells the two kinds apart (InstancedShader).
+const ShaderCacheEntry *FindInstancedEntry(uint64_t hash);
 
 // Builds the active backend's shader from a cache entry (decompressing the
 // cache on first use). nullptr on failure.

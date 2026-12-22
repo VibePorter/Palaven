@@ -23,6 +23,11 @@
 
 #include <rex/cvar.h>
 REXCVAR_DECLARE(bool, me3_ring_short_draw);
+REXCVAR_DEFINE_BOOL(me3_ring_relaxed_wake, false, "ME3/Performance",
+                    "Lock-free render queue: a draw does not wait for its own publishing store before it looks whether "
+                    "the render thread sleeps (a wake missed that way comes with the next push, at most 2 ms later). "
+                    "Needs sa2_renut_wake_batch > 1. A/B 228")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // sa2-nx (2026-10-20): see g_done_waiters and Run.
 REXCVAR_DEFINE_BOOL(sa2_renut_done_notify_waiters, true, "SA2/Renderer",
@@ -186,6 +191,7 @@ struct alignas(64) RingSlot {
   Item item;
 };
 RingSlot *g_ring = nullptr;
+bool g_relaxed_wake = false;  // latched in Start
 bool g_short_draw = false;  // latched before starting either side of the queue
 
 // The Switch slot has seq, work, flags and both prefetch pointers in bytes
@@ -514,6 +520,7 @@ void Start() {
     g_wake_batch = WakeBatch();
     if (g_lockfree) {
       g_short_draw = REXCVAR_GET(me3_ring_short_draw);
+      g_relaxed_wake = REXCVAR_GET(me3_ring_relaxed_wake) && g_wake_batch > 1 && g_notify_idle;
       g_ring = new RingSlot[kRingSlots];
       for (uint64_t i = 0; i < kRingSlots; ++i)
         g_ring[i].seq.store(i, std::memory_order_relaxed);
@@ -578,6 +585,21 @@ bool PushRing(Item &&item, bool draw) {
   }
   __builtin_prefetch(&g_ring[(pos + kRingAhead) & (kRingSlots - 1)], 1);
   FillRingItem(slot->item, std::move(item), draw);
+  // ME3 (2026-12-22, me3_ring_relaxed_wake, A/B 228): a draw is published with a plain release and does not wait for
+  // that store before it looks for a sleeper. A wake missed that way is one of a draw, which wake_batch already lets
+  // sleep: the next push sees it, a wait for the render thread takes g_mutex (WakeForWaitLocked), and the render
+  // thread looks again within 2 ms. Everything else keeps the ordered form.
+  if (draw && g_relaxed_wake && banjo::renut_gpu::Me3AbTargetOn(228)) {
+    slot->seq.store(pos + 1, std::memory_order_release);
+    if (g_waiting.load(std::memory_order_relaxed) &&
+        pos + 1 - g_dequeue.load(std::memory_order_relaxed) >= g_wake_batch) {
+      {
+        std::lock_guard lock(g_mutex);
+      }
+      g_work_cv.notify_one();
+    }
+    return true;
+  }
   slot->seq.store(pos + 1, std::memory_order_seq_cst);
   // sa2-nx (sa2_renut_wake_batch): a draw wakes a sleeping render thread once enough are queued.
   const bool wake = (g_waiting.load(std::memory_order_seq_cst) &&

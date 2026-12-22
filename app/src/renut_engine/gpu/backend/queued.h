@@ -16,6 +16,7 @@
 
 #include <rex/types.h>
 
+#include "renut_engine/gpu/backend/draw_batch.h"
 #include "renut_engine/gpu/render/draw.h"
 
 namespace renut::gpu {

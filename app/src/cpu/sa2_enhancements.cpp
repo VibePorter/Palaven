@@ -46,6 +46,13 @@ REXCVAR_DEFINE_STRING(switch_profile_stacks_always, "", "SA2 enhancements",
                       "Switch: with switch_profile_stacks_top, also sample these threads at every tick (name substrings, "
                       "comma separated, e.g. \"X82FE7F48,Audio Worker\")")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ME3 (2026-12-22): what a freeze waits for. The B80 logs had 4-6 s without a frame and next to no card reads.
+REXCVAR_DEFINE_INT32(switch_profile_freeze_ms, 0, "SA2 enhancements",
+                     "Switch: when no new picture came for this many ms, sample every thread's stack until one comes "
+                     "and write it to logs/rex/rex_freezes.log (nothing is sampled in normal play; not with "
+                     "switch_profile_stacks); 0 = off")
+    .range(0, 10000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(switch_profile_report, true, "SA2 enhancements",
                     "Switch: the profiler writes its 10-second report to logs/rex/rex_profile.log (false = no file)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);

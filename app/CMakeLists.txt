@@ -276,7 +276,25 @@ if(MGR_RENUT_RENDERER)
                 me3_src/me3_ini_override.cpp
                 me3_src/me3_gameover_layout.cpp
                 # ME3 (2026-12-14): native LZX of appDecompressMemory sub_824BC828 (me3_native_lzx, self-checked).
-                me3_src/me3_lzx.cpp)
+                me3_src/me3_lzx.cpp
+                # ME3 (2026-12-22): origin trace of the shaders no package holds (me3_shader_origin_dir, PC diagnostic).
+                me3_src/me3_shader_origin.cpp
+                # ME3 (2026-12-22): static base-pass draws from a worker, step 1 (compare mode; me3_static_replay_compare).
+                me3_src/me3_static_replay.cpp
+                # ME3 (2026-12-22): static prepass meshes drawn in groups (me3_prepass_batch).
+                me3_src/me3_prepass_batch.cpp
+                # ME3 (2026-12-22): the main colour pass the same way (me3_base_batch).
+                me3_src/me3_base_batch.cpp
+                # ME3 (2026-12-22): the light passes and shadow depth maps (me3_light_shadow_count).
+                me3_src/me3_light_shadow_batch.cpp
+                me3_src/me3_light_lists.cpp
+                me3_src/me3_native_setters.cpp
+                me3_src/me3_native_mesh_params.cpp
+                me3_src/me3_native_umbra_tests.cpp
+                me3_src/me3_native_material.cpp
+                me3_src/me3_draw_census.cpp
+                # ME3 (2026-12-22): UE3's own graphics switches (me3_game_aa, me3_composite_lights, ...).
+                me3_src/me3_gfx_switches.cpp)
             # ME3 (2026-12-13, occlusion queries port): me3_src/me3_occlusion_queries.cpp (real GPU occlusion counts)
             # builds in the mgr_renut_gpu target (cmake/mgr_renut_gpu.cmake): it needs the plume headers.
         endif()

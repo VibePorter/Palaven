@@ -17,6 +17,7 @@
 
 extern "C" void Me2LoadShaderConstantBlocks(uint8_t* base, uint32_t device);  // me2_src/me2_constant_blocks.cpp
 extern "C" void Me3StateCensusFrame(uint64_t frames, uint64_t draws);       // me3_state_census.cpp (generated)
+void Me3GfxSwitchesFrame(uint8_t* base);  // me3_gfx_switches.cpp (2026-12-22)
 // ME3 (2026-12-10): draws issued, for me3_state_census's per-draw figures.
 static std::atomic<uint64_t> g_me3_draws{0};
 
@@ -33,6 +34,7 @@ REX_HOOK_RAW(sub_82E92790) {  // D3DDevice_Swap
   static std::atomic<uint64_t> census_frames{0};
   Me3StateCensusFrame(census_frames.fetch_add(1, std::memory_order_relaxed) + 1,
                       g_me3_draws.load(std::memory_order_relaxed));
+  Me3GfxSwitchesFrame(base);
   SA2_RENUT_YIELD_SHARED(sub_82E92790);
   __imp__sub_82E92790(ctx, base);
   g_sa2_game_frames.fetch_add(1, std::memory_order_relaxed);

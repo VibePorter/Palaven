@@ -5,12 +5,14 @@
 #include "renut_engine/gpu/backend/delta_layout_guard.h"  // ME3 port 391
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -51,6 +53,11 @@ inline void CopyUnits64(unsigned char *to, const unsigned char *from, unsigned u
 #include "renut_engine/gpu/sa2_line_compare.h"
 #include "renut_engine/gpu/me3_delta40.h"
 #include "rex/system/xmemory.h"
+
+extern std::atomic<uint64_t> g_sa2_game_frames;
+namespace banjo::renut_gpu {
+bool Me3AbTargetOn(int target);  // banjo_renut_tuning.cpp
+}
 
 #include "../../../../me2_src/me2_watch.h"
 #ifdef ME3_DELTA_WATCH
@@ -197,12 +204,31 @@ REXCVAR_DEFINE_BOOL(me3_capture_pool_split, false, "ME3/Renderer",
 // Renut's (DeviceForDraw); now fixed-size inline loads and copies. The constant groups were already copied 64 bytes at
 // a time (CopyUnits64). With me2_renut_delta_prefetch on, the prefetch also takes deadpool's light form (one line in
 // four of the guest device, none of the shadow, nothing when the chain is on another device). Exact.
+REXCVAR_DEFINE_BOOL(me3_instancing, false, "ME3/Renderer",
+                    "Copies of one mesh in a group of the depth prepass (me3_prepass_batch) go to the GPU in one draw call. "
+                    "The same depth ('[instancing]' lines every 10 s; A/B 222). false: a draw call each")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_instancing_base, false, "ME3/Renderer",
+                    "Copies of one mesh in a group of the main colour pass with baked light per vertex (me3_base_batch) go to "
+                    "the GPU in one draw call, each with its own light ('[instancing] colour' lines every 10 s; A/B 223). "
+                    "false: a draw call each")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_instancing_base_mark, false, "ME3/Diagnostics",
+                    "me3_instancing_base's copies get their baked light in bright red: shows which pixels they cover")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_instancing_census, false, "ME3/Diagnostics",
+                    "Which device bytes differ between copies of one mesh in the static groups, by shader pair ('[copies]' lines "
+                    "every 10 s)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(deadpool_delta_copies, true, "Banjo/Enhancements",
                     "deadpool-nx (exact; ME3 port of the ultimate base's 316): a delta's short chunk compared and "
                     "copied with fixed-size inline loads instead of memcmp / memcpy calls, on the game thread and the "
                     "render thread; me2_renut_delta_prefetch (when on) primes one line in four of the guest device's "
                     "compared chunks and none of the shadow, only when the chain is on this device. false: as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+bool Me3DrawCensusOn();  // me3_src/me3_draw_census.cpp
+void Me3DrawCensus(const uint64_t *delta, const uint64_t *mesh, uint32_t bytes, uint32_t followers, uint32_t boxes);
 
 namespace renut::gpu {
 
@@ -229,6 +255,8 @@ struct DrawCapture {
   SnapshotKind snapshot = SnapshotKind::Whole;  // sa2-nx (2026-10-20)
   std::vector<u8> verify;  // sa2-nx: the whole device as well (sa2_renut_snapshot_deltas_verify)
   DrawCall call;
+  BatchFollowers followers;  // ME3 (2026-12-22, draw_batch.h): drawn after 'call'; empty again once drawn
+  BoxDraws *boxes = nullptr;  // ME3 (2026-12-22, draw_batch.h): drawn instead of 'call' alone; null again once drawn
   // banjo-nx (2026-10-19, CPU proposal 23): a queued clear's or resolve's arguments. They come from the same pool as
   // the draws' captures: each made three heap allocations on the game thread (its arguments, a device snapshot, a
   // closure too large for std::function's own storage), freed on the render thread through the one malloc lock.
@@ -772,6 +800,14 @@ bool g_defer_replayed = false;
 std::atomic<uint64_t> g_delta_raw_taken{0}, g_delta_raw_changed{0};
 
 // sa2-nx (sa2_renut_snapshot_deltas), on the render thread: the device a queued draw reads.
+// ME3 (2026-12-22): the chain's last draw was a batch's last follower (DrawFollowersLocked): the index buffer, these chunks
+// and the constants it had differ from the rebuilt device, which is the batch's first draw's again.
+bool g_batch_tail = false;
+uint64_t g_batch_tail_chunks[2] = {};
+constexpr u32 kIndexBufferChunk = ChainChunkOf(d3d::kDeviceOffsetIndexBuffer);
+static_assert(kIndexBufferChunk >= 64 && kIndexBufferChunk < 128);
+constexpr uint64_t kIndexBufferChunkBit = uint64_t(1) << (kIndexBufferChunk - 64);
+
 const u8 *DeviceForDraw(const DrawCapture &capture) {
   if (g_defer_replayed) {
     ++g_chain_seq;  // a gap: nothing the replays left in the memos is reused
@@ -789,6 +825,7 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_vs_dirty = g_chain_ps_dirty = ~uint64_t(0);
     g_chain_hint.seq = ++g_chain_seq;
     g_chain_hint.changed[0] = g_chain_hint.changed[1] = ~uint64_t(0);  // a whole copy: every chunk
+    g_batch_tail = false;
   } else {
     const u8 *from = capture.state.data();
     DeltaHeader h;
@@ -818,6 +855,12 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
     g_chain_hint.changed[0] = changed[0];
     g_chain_hint.changed[1] = changed[1];
     g_chain_hint.consts_changed = (h.vs | h.ps) != 0;
+    if (g_batch_tail) [[unlikely]] {
+      g_batch_tail = false;
+      g_chain_hint.changed[0] |= g_batch_tail_chunks[0];
+      g_chain_hint.changed[1] |= g_batch_tail_chunks[1];
+      g_chain_hint.consts_changed = true;
+    }
     g_chain_vs_dirty |= h.vs;
     g_chain_ps_dirty |= h.ps;
     g_defer_acc.chunks[0] |= changed[0];
@@ -875,7 +918,440 @@ const u8 *DeviceForDraw(const DrawCapture &capture) {
   return g_delta_device;
 }
 
+// ME3 (2026-12-22, draw_batch.h), render thread: the draws that go with the chain draw just made. Each is a chain draw of
+// its own whose device is the first one's with the index buffer and the patches changed; the device is put back after them,
+// as the game thread's side of the chain knows only the first draw.
+//
+// ME3 (2026-12-22, me3_instancing): followers that draw the same mesh (index buffer and range) and differ in the world matrix
+// alone go in one draw call each kMaxMeshInstances, when the vertex shader has an instanced copy (shader_library.h
+// FindInstancedEntry): their matrices are written to c16.. of the device, one after another. The same shader text and
+// order of operations, so the same depth.
+struct InstancingStats {
+  uint64_t copies = 0, draws = 0, singles = 0, failed = 0, frame0 = 0;
+  uint64_t base_copies = 0, base_draws = 0, base_singles = 0, base_failed = 0, base_unready = 0, base_split = 0;
+  std::chrono::steady_clock::time_point since{};
+} g_instancing;
+
+void ReportInstancing() {
+  InstancingStats &s = g_instancing;
+  const auto now = std::chrono::steady_clock::now();
+  const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
+  if (s.since != std::chrono::steady_clock::time_point{}) {
+    if (now - s.since < std::chrono::seconds(10)) return;
+    const double f = double(std::max<uint64_t>(frame - s.frame0, 1));
+    RGPU_INFO("[instancing] a frame: {:.1f} meshes in {:.1f} instanced draws, {:.1f} grouped meshes drawn singly; {} draws failed",
+              double(s.copies) / f, double(s.draws) / f, double(s.singles) / f, s.failed);
+    if (s.base_copies || s.base_singles)
+      RGPU_INFO("[instancing] colour, a frame: {:.1f} meshes in {:.1f} instanced draws, {:.1f} grouped meshes drawn singly; "
+                "{:.1f} copies whose light was not ready, {:.1f} alone in their buffer; {} draws failed",
+                double(s.base_copies) / f, double(s.base_draws) / f, double(s.base_singles) / f, double(s.base_unready) / f,
+                double(s.base_split) / f, s.base_failed);
+  }
+  s = {};
+  s.since = now;
+  s.frame0 = frame;
+}
+
+// me3_instancing_census: the group's meshes by index buffer and range, its first one included.
+void CopiesCensus(const BatchFollowers &batch, const DrawCall &first, size_t stride) {
+  struct Kind { uint64_t copies = 0, sets = 0, most = 0; };
+  static std::map<std::string, Kind> kinds;
+  static std::map<std::string, std::string> declarations;
+  static uint64_t frame0 = g_sa2_game_frames.load();
+  static auto since = std::chrono::steady_clock::now();
+  std::map<std::array<u32, 3>, std::vector<const u8 *>> sets;
+  std::vector<u8> own;
+  for (const BatchPatch &p : batch.patches) own.insert(own.end(), g_delta_device + p.at, g_delta_device + p.at + p.size);
+  u32 ib;
+  std::memcpy(&ib, g_delta_device + d3d::kDeviceOffsetIndexBuffer, 4);
+  sets[{__builtin_bswap32(ib), first.start_index, first.count}].push_back(own.data());
+  for (size_t i = 0; i < batch.draws.size(); ++i)
+    sets[{batch.draws[i].index_buffer, batch.draws[i].start_index, batch.draws[i].count}].push_back(batch.bytes.data() + stride * i);
+  const std::string shaders = DescribeDrawShadersLocked(g_delta_device, false);
+  for (const auto &[mesh, copies] : sets) {
+    if (copies.size() < 3) continue;
+    std::string vary = " vary:", same = " | same:";
+    size_t at = 0;
+    for (const BatchPatch &p : batch.patches) {
+      bool differs = false;
+      for (const u8 *c : copies) differs |= std::memcmp(c + at, copies[0] + at, p.size) != 0;
+      at += p.size;
+      const bool pixel = p.at >= kDeltaPixelF, constant = p.at >= kDeltaVertexF && p.at < kDeltaTailBegin;
+      (differs ? vary : same) += constant ? fmt::format(" {} c{}[{}]", pixel ? "ps" : "vs", (p.at - (pixel ? kDeltaPixelF : kDeltaVertexF)) / 16, p.size)
+                                          : fmt::format(" +{:X}[{}]", p.at, p.size);
+    }
+    Kind &k = kinds[shaders + vary + same];
+    k.copies += copies.size();
+    ++k.sets;
+    k.most = std::max<uint64_t>(k.most, copies.size());
+    if (declarations.size() < 200 && !declarations.contains(shaders)) {
+      declarations[shaders] = DescribeDrawShadersLocked(g_delta_device, true);
+      RGPU_INFO("[copies-declaration] {}:{}", shaders, declarations[shaders]);
+    }
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (now - since < std::chrono::seconds(10)) return;
+  const uint64_t frame = g_sa2_game_frames.load();
+  const double f = double(std::max<uint64_t>(frame - frame0, 1));
+  for (const auto &[text, k] : kinds)
+    RGPU_INFO("[copies] a frame: {:.1f} copies in {:.1f} sets (most {}): {}", double(k.copies) / f, double(k.sets) / f, k.most, text);
+  kinds.clear();
+  since = now;
+  frame0 = frame;
+}
+
+// me3_instancing_base: the group's copies of one mesh that one draw can take: they differ in c6-c14 and the light map stream
+// alone and have their baked light ready in one buffer. 'taken' marks their followers. Changes the device's patched bytes.
+struct BaseInstances {
+  BatchFollower mesh;
+  std::vector<u32> followers;
+  std::vector<u8> registers;  // kBaseInstanceRegisters * 16 bytes a copy, as the device has them
+  plume::RenderBuffer *buffer = nullptr;
+  u32 buffer_bytes = 0;
+};
+constexpr u32 kLightStream = 3, kLightFetchAt = 0x6F0 + 8 * (17 - kLightStream), kLightSourceAt = 0x320C + 4 * kLightStream;
+static_assert(d3d::kDeviceOffsetStreamSources + 4 * kLightStream == kLightSourceAt);
+
+size_t CollectBaseInstances(const BatchFollowers &batch, const DrawCall &first, size_t stride, size_t least,
+                            std::vector<BaseInstances> &out, std::vector<u8> &taken) {
+  constexpr u32 kOwnAt = kDeltaVertexF + 6 * 16, kOwnEnd = kOwnAt + kBaseInstanceRegisters * 16;
+  constexpr size_t kOwnBytes = kBaseInstanceRegisters * 16;
+  bool light = false;
+  std::vector<std::pair<size_t, size_t>> fixed;  // parts of a follower's bytes its set must share
+  size_t at = 0;
+  for (const BatchPatch &p : batch.patches) {
+    if (p.at == kLightFetchAt && p.size == 8)
+      light = true;
+    else if (!(p.at == kLightSourceAt && p.size == 4) && !(p.at >= kOwnAt && p.at + p.size <= kOwnEnd))
+      fixed.emplace_back(at, p.size);
+    at += p.size;
+  }
+  if (!light) return 0;
+  const u8 *const bytes = batch.bytes.data();
+  static std::vector<std::vector<u32>> sets;
+  size_t set_count = 0;
+  for (u32 i = 0; i < batch.draws.size(); ++i) {
+    const BatchFollower &f = batch.draws[i];
+    size_t k = 0;
+    for (; k < set_count; ++k) {
+      const u32 other = sets[k][0];
+      const BatchFollower &g = batch.draws[other];
+      if (g.index_buffer != f.index_buffer || g.start_index != f.start_index || g.count != f.count) continue;
+      bool same = true;
+      for (const auto &[from, size] : fixed)
+        same = same && std::memcmp(bytes + stride * i + from, bytes + stride * other + from, size) == 0;
+      if (same) break;
+    }
+    if (k == set_count) {
+      if (set_count == sets.size()) sets.emplace_back();
+      sets[set_count++].clear();
+    }
+    sets[k].push_back(i);
+  }
+  size_t count = 0;
+  for (size_t k = 0; k < set_count; ++k) {
+    if (sets[k].size() < least) continue;
+    const BatchFollower &mesh = batch.draws[sets[k][0]];
+    DrawCall call = first;
+    call.start_index = mesh.start_index;
+    call.count = mesh.count;
+    const u32 be = __builtin_bswap32(mesh.index_buffer);
+    std::memcpy(g_delta_device + d3d::kDeviceOffsetIndexBuffer, &be, 4);
+    InstanceLightMaps lights;
+    if (!lights.Open(g_delta_device, call, kLightStream)) continue;
+    const size_t set_first = count;
+    for (const u32 i : sets[k]) {
+      const u8 *from = bytes + stride * i;
+      for (const BatchPatch &p : batch.patches) {
+        std::memcpy(g_delta_device + p.at, from, p.size);
+        from += p.size;
+      }
+      InstanceLightMap map;
+      if (!lights.Find(g_delta_device, call, map)) {
+        ++g_instancing.base_unready;
+        continue;
+      }
+      size_t m = set_first;
+      while (m < count && (out[m].buffer != map.buffer || out[m].followers.size() == kMaxBaseInstances)) ++m;
+      if (m == count) {
+        if (count == out.size()) out.emplace_back();
+        BaseInstances &made = out[count++];
+        made.mesh = mesh;
+        made.followers.clear();
+        made.registers.clear();
+        made.buffer = map.buffer;
+        made.buffer_bytes = map.buffer_bytes;
+      }
+      BaseInstances &to = out[m];
+      to.followers.push_back(i);
+      const size_t own = to.registers.size();
+      to.registers.resize(own + kOwnBytes);
+      std::memcpy(to.registers.data() + own, g_delta_device + kOwnAt, kOwnBytes);
+      const u32 block = __builtin_bswap32(std::bit_cast<u32>(float(map.block)));
+      std::memcpy(to.registers.data() + own + 4 * 16 + 12, &block, 4);  // c10.w
+      static const bool mark = REXCVAR_GET(me3_instancing_base_mark);
+      if (mark) {
+        const u32 red[4] = {__builtin_bswap32(std::bit_cast<u32>(40.0f)), 0, 0, 0};
+        std::memcpy(to.registers.data() + own + 7 * 16, red, 16);  // c13, c14: the light's scales
+        std::memcpy(to.registers.data() + own + 8 * 16, red, 16);
+      }
+    }
+  }
+  for (size_t m = 0; m < count; ++m) {
+    if (out[m].followers.size() < least) {
+      g_instancing.base_split += out[m].followers.size();
+      out[m].followers.clear();
+    }
+    for (const u32 i : out[m].followers) taken[i] = 1;
+  }
+  return count;
+}
+
+void DrawFollowersLocked(DrawCapture &capture, const DrawCall &first, const ReplayConstants &chain) {
+  BatchFollowers &batch = capture.followers;
+  u8 *const buffer = g_delta_device + d3d::kDeviceOffsetIndexBuffer;
+  uint64_t vs = 0, ps = 0, chunks[2] = {0, kIndexBufferChunkBit};
+  size_t stride = 0;
+  for (const BatchPatch &p : batch.patches) {
+    stride += p.size;
+    const u32 last = p.at + p.size - 1;
+    if (p.at >= kDeltaVertexF && last < kDeltaTailBegin) {
+      const bool pixel = p.at >= kDeltaPixelF;
+      const u32 from = pixel ? kDeltaPixelF : kDeltaVertexF;
+      for (u32 g = (p.at - from) / kDeltaUnitBytes; g <= (last - from) / kDeltaUnitBytes; ++g)
+        (pixel ? ps : vs) |= uint64_t(1) << (63 - g);
+    } else {
+      for (u32 c = ChainChunkOf(p.at); c <= ChainChunkOf(last); ++c)
+        chunks[c / 64] |= uint64_t(1) << (c % 64);
+    }
+  }
+  if (batch.bytes.size() != stride * batch.draws.size()) {  // never expected
+    static bool told = false;
+    if (!std::exchange(told, true)) RGPU_WARN("Batch dropped: {} bytes for {} draws of {}", batch.bytes.size(), batch.draws.size(), stride);
+    batch.Clear();
+    return;
+  }
+  static std::vector<u8> old;
+  old.resize(stride);
+  u8 old_buffer[4];
+  std::memcpy(old_buffer, buffer, 4);
+  size_t at = 0;
+  for (const BatchPatch &p : batch.patches) {
+    std::memcpy(old.data() + at, g_delta_device + p.at, p.size);
+    at += p.size;
+  }
+  const u8 *from = batch.bytes.data();
+  DrawCall call = first;
+  static const bool census = REXCVAR_GET(me3_instancing_census);
+  if (census) CopiesCensus(batch, first, stride);
+  // me3_instancing: 'sets', the followers of one mesh; 'single' those left for the loop below.
+  static const bool instancing = REXCVAR_GET(me3_instancing);
+  constexpr size_t kMinInstances = 3;  // a shader change and back costs about two of the draws it replaces
+  constexpr u32 kWorldAt = kDeltaVertexF + 6 * 16, kInstancesAt = kDeltaVertexF + kInstanceRegister * 16;
+  static std::vector<std::vector<u32>> sets;
+  size_t set_count = 0;
+  const bool world_only = batch.patches.size() == 1 && batch.patches[0].at == kWorldAt && batch.patches[0].size == 64;
+  if (instancing && world_only && batch.draws.size() >= kMinInstances && banjo::renut_gpu::Me3AbTargetOn(222) &&
+      InstancedShaderReadyLocked(g_delta_device)) {
+    for (u32 i = 0; i < batch.draws.size(); ++i) {
+      const BatchFollower &f = batch.draws[i];
+      size_t k = 0;
+      while (k < set_count) {
+        const BatchFollower &g = batch.draws[sets[k][0]];
+        if (g.index_buffer == f.index_buffer && g.start_index == f.start_index && g.count == f.count) break;
+        ++k;
+      }
+      if (k == set_count) {
+        if (set_count == sets.size()) sets.emplace_back();
+        sets[set_count++].clear();
+      }
+      sets[k].push_back(i);
+    }
+  }
+  static std::vector<u8> instanced;  // the follower is in an instanced draw
+  instanced.assign(batch.draws.size(), 0);
+  for (size_t k = 0; k < set_count; ++k)
+    if (sets[k].size() >= kMinInstances)
+      for (const u32 i : sets[k]) instanced[i] = 1;
+  static const bool instancing_base = REXCVAR_GET(me3_instancing_base);
+  static std::vector<BaseInstances> base_sets;
+  const size_t base_count = instancing_base && !world_only && batch.draws.size() >= kMinInstances &&
+                                    banjo::renut_gpu::Me3AbTargetOn(223)
+                                ? CollectBaseInstances(batch, first, stride, kMinInstances, base_sets, instanced)
+                                : 0;
+  const auto draw_one = [&](u32 index) {
+    const BatchFollower &f = batch.draws[index];
+    from = batch.bytes.data() + stride * index;
+    const u32 be = __builtin_bswap32(f.index_buffer);
+    std::memcpy(buffer, &be, 4);
+    for (const BatchPatch &p : batch.patches) {
+      std::memcpy(g_delta_device + p.at, from, p.size);
+      from += p.size;
+    }
+    call.start_index = f.start_index;
+    call.count = f.count;
+    g_chain_hint.seq = ++g_chain_seq;
+    g_chain_hint.changed[0] = chunks[0];
+    g_chain_hint.changed[1] = chunks[1];
+    g_chain_hint.consts_changed = true;
+    g_chain_vs_dirty |= vs;
+    g_chain_ps_dirty |= ps;
+    DrawStateLocked(g_delta_device, call, &chain);
+  };
+  for (u32 i = 0; i < batch.draws.size(); ++i)
+    if (!instanced[i]) {
+      draw_one(i);
+      ++(world_only ? g_instancing.singles : g_instancing.base_singles);
+    }
+  uint64_t instance_groups = 0;  // the constant groups written below
+  alignas(64) static u8 old_instances[kMaxMeshInstances * 64];
+  for (size_t k = 0; k < set_count; ++k) {
+    const std::vector<u32> &set = sets[k];
+    if (set.size() < kMinInstances) continue;
+    if (!instance_groups) std::memcpy(old_instances, g_delta_device + kInstancesAt, sizeof(old_instances));
+    for (size_t first_copy = 0; first_copy < set.size(); first_copy += kMaxMeshInstances) {
+      const u32 n = u32(std::min<size_t>(set.size() - first_copy, kMaxMeshInstances));
+      const BatchFollower &f = batch.draws[set[first_copy]];
+      const u32 be = __builtin_bswap32(f.index_buffer);
+      std::memcpy(buffer, &be, 4);
+      uint64_t groups = 0;
+      for (u32 i = 0; i < n; ++i) {
+        std::memcpy(g_delta_device + kInstancesAt + 64 * i, batch.bytes.data() + stride * set[first_copy + i], 64);
+        groups |= uint64_t(1) << (63 - (kInstanceRegister / 4 + i));
+      }
+      instance_groups |= groups;
+      DrawCall many = first;
+      many.start_index = f.start_index;
+      many.count = f.count;
+      many.instances = n;
+      g_chain_hint.seq = ++g_chain_seq;
+      g_chain_hint.changed[0] = chunks[0];
+      g_chain_hint.changed[1] = chunks[1];
+      g_chain_hint.consts_changed = true;
+      g_chain_vs_dirty |= groups;
+      if (DrawStateLocked(g_delta_device, many, &chain)) {
+        g_instancing.copies += n;
+        ++g_instancing.draws;
+      } else {
+        ++g_instancing.failed;
+        for (u32 i = 0; i < n; ++i) draw_one(set[first_copy + i]);
+      }
+    }
+  }
+  for (size_t m = 0; m < base_count; ++m) {
+    const BaseInstances &set = base_sets[m];
+    const u32 n = u32(set.followers.size());
+    if (!n) continue;
+    if (!instance_groups) std::memcpy(old_instances, g_delta_device + kInstancesAt, sizeof(old_instances));
+    const u32 be = __builtin_bswap32(set.mesh.index_buffer);
+    std::memcpy(buffer, &be, 4);
+    from = batch.bytes.data() + stride * set.followers[0];  // what the set shares, and a stream 3 to bind
+    for (const BatchPatch &p : batch.patches) {
+      std::memcpy(g_delta_device + p.at, from, p.size);
+      from += p.size;
+    }
+    std::memcpy(g_delta_device + kInstancesAt, set.registers.data(), set.registers.size());
+    uint64_t groups = 0;
+    for (u32 g = kInstanceRegister / 4; g <= (kInstanceRegister + n * kBaseInstanceRegisters - 1) / 4; ++g)
+      groups |= uint64_t(1) << (63 - g);
+    instance_groups |= groups;
+    DrawCall many = first;
+    many.start_index = set.mesh.start_index;
+    many.count = set.mesh.count;
+    many.instances = n;
+    many.instance_buffer = set.buffer;
+    many.instance_buffer_bytes = set.buffer_bytes;
+    g_chain_hint.seq = ++g_chain_seq;
+    g_chain_hint.changed[0] = chunks[0];
+    g_chain_hint.changed[1] = chunks[1];
+    g_chain_hint.consts_changed = true;
+    g_chain_vs_dirty |= vs | groups;
+    g_chain_ps_dirty |= ps;
+    if (DrawStateLocked(g_delta_device, many, &chain)) {
+      g_instancing.base_copies += n;
+      ++g_instancing.base_draws;
+    } else {
+      ++g_instancing.base_failed;
+      for (const u32 i : set.followers) draw_one(i);
+    }
+  }
+  if (instance_groups) {
+    std::memcpy(g_delta_device + kInstancesAt, old_instances, sizeof(old_instances));
+    g_chain_vs_dirty |= instance_groups;
+  }
+  if (instancing || instancing_base) ReportInstancing();
+  at = 0;
+  for (const BatchPatch &p : batch.patches) {
+    std::memcpy(g_delta_device + p.at, old.data() + at, p.size);
+    at += p.size;
+  }
+  std::memcpy(buffer, old_buffer, 4);
+  g_chain_vs_dirty |= vs;
+  g_chain_ps_dirty |= ps;
+  g_batch_tail = true;
+  g_batch_tail_chunks[0] = chunks[0];
+  g_batch_tail_chunks[1] = chunks[1];
+  batch.Clear();
+}
+
+// ME3 (2026-12-22, QueueBoxDraws): a few lists kept for the next batches.
+std::mutex g_box_draws_mutex;
+std::vector<BoxDraws *> g_box_draws_free;
+void GiveBoxDraws(BoxDraws *boxes) {
+  boxes->draws.clear();
+  boxes->bytes.clear();
+  std::lock_guard lock(g_box_draws_mutex);
+  g_box_draws_free.push_back(boxes);
+}
+
+// The first draw applies the chain's delta; to the next ones nothing changed but the user memory (RepeatDrawLocked).
+void DrawBoxesLocked(DrawCapture &capture, const u8 *device, DrawCall call, const ReplayConstants &chain) {
+  BoxDraws &boxes = *capture.boxes;
+  bool first = true;
+  for (const BoxDraw &b : boxes.draws) {
+    call.count = b.index_count;
+    call.up_vertex_count = b.vertex_count;
+    call.up_vertices = boxes.bytes.data() + b.vertices;
+    call.up_indices = boxes.bytes.data() + b.indices;
+    if (!std::exchange(first, false)) {
+      g_chain_hint.seq = ++g_chain_seq;
+      g_chain_hint.changed[0] = g_chain_hint.changed[1] = 0;
+      g_chain_hint.consts_changed = false;
+    }
+    boxes.query_op(0, b.query);
+    DrawStateLocked(device, call, &chain);
+    boxes.query_op(b.query, 0);
+  }
+  GiveBoxDraws(std::exchange(capture.boxes, nullptr));
+}
+
+// ME3 (2026-12-22, diagnostic, me3_draw_census.cpp).
+[[gnu::cold, gnu::noinline]] void NoteDrawCensus(const DrawCapture &capture) {
+  // The chunks of the vertex fetch constants (+0x700 .. +0x77F) and of the index buffer and streams (+0x31C0 .. +0x327F).
+  static constexpr DeltaChunkMask mesh = [] {
+    DeltaChunkMask m{};
+    for (u32 i = 0; i < kDeltaChunks; ++i)
+      if (const u32 at = DeltaChunkOffset(i); (at >= 0x700 && at < 0x780) || (at >= 0x31C0 && at < 0x3280))
+        m.w[i / 64] |= uint64_t(1) << (i % 64);
+    return m;
+  }();
+  DeltaHeader h{};
+  const bool delta = capture.snapshot == SnapshotKind::Delta;
+  if (delta)
+    std::memcpy(&h, capture.state.data(), sizeof(h));
+  const uint64_t words[4] = {h.chunks[0], h.chunks[1], h.vs, h.ps};
+  u32 bytes = 64 * u32(std::popcount(h.vs) + std::popcount(h.ps));
+  for (u32 word = 0; word < 2; ++word)
+    for (uint64_t b = h.chunks[word]; b; b &= b - 1)
+      bytes += DeltaChunkSize(word * 64 + u32(std::countr_zero(b)));
+  Me3DrawCensus(delta ? words : nullptr, mesh.w, bytes, u32(capture.followers.draws.size()),
+                capture.boxes ? u32(capture.boxes->draws.size()) : 0);
+}
+
 void QueueCapture(DrawCapture *capture) {
+  static const bool census = Me3DrawCensusOn();
+  if (census) [[unlikely]]
+    NoteDrawCensus(*capture);
   // sa2-nx (2026-10-20, sa2_renut_prefetch_next): the capture and its device bytes, written on the game thread's core,
   // are fetched into the render thread's cache while it does the item before this one.
   render_thread::QueuePrefetched(capture, capture->state.data(), [capture] {
@@ -943,7 +1419,12 @@ void QueueCapture(DrawCapture *capture) {
       // sa2-nx (sa2_renut_snapshot_deltas_constants): every constant is the rebuilt device's (no running device).
       const ReplayConstants chain{nullptr, ~uint64_t(0), ~uint64_t(0), &g_chain_vs_dirty, &g_chain_ps_dirty,
                                   g_chain_id};
-      DrawStateLocked(device, call, &chain);
+      if (capture->boxes) [[unlikely]]
+        DrawBoxesLocked(*capture, device, call, chain);
+      else
+        DrawStateLocked(device, call, &chain);
+      if (!capture->followers.draws.empty())
+        DrawFollowersLocked(*capture, call, chain);
     } else {
       DrawStateLocked(device, call);
     }
@@ -1526,6 +2007,39 @@ static void PrefetchDelta(u32 device_va) {
   }
 }
 
+static thread_local DrawBatchHook *t_draw_batch = nullptr;
+void SetDrawBatchHook(DrawBatchHook *hook) { t_draw_batch = hook; }
+bool DrawBatchesPossible() { return ChainConstantsOn() && !g_defer_draws; }
+
+BoxDraws *TakeBoxDraws() {
+  std::lock_guard lock(g_box_draws_mutex);
+  if (g_box_draws_free.empty())
+    return new BoxDraws();
+  BoxDraws *boxes = g_box_draws_free.back();
+  g_box_draws_free.pop_back();
+  return boxes;
+}
+
+bool QueueBoxDraws(u32 device_va, u32 primitive, u32 stride, BoxDraws *boxes) {
+  FlushDeferredVertices(device_va);
+  RunReadyCallbacks();
+  if (!boxes->draws.empty() && DrawBatchesPossible()) {
+    DrawCall call;
+    call.primitive = primitive;
+    call.indexed = true;
+    call.up_stride = stride;
+    call.up_indices_32 = true;
+    std::unique_lock<std::mutex> chain(g_delta.mutex);
+    if (DrawCapture *capture = CaptureDelta(device_va, call)) {
+      capture->boxes = boxes;
+      QueueCapture(capture);
+      return true;
+    }
+  }
+  GiveBoxDraws(boxes);
+  return false;
+}
+
 void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_index_bytes) {
   PrefetchDelta(device_va);
   FlushDeferredVertices(device_va);
@@ -1553,6 +2067,11 @@ void QueueDraw(u32 device_va, const DrawCall &call, u32 up_vertex_bytes, u32 up_
     grow_with_room(capture->indices, up_index_bytes);
     capture->indices.assign(call.up_indices, call.up_indices + up_index_bytes);
   }
+  if (t_draw_batch && capture->snapshot != SnapshotKind::Whole) [[unlikely]]
+    t_draw_batch->on_draw(t_draw_batch->self,
+                          {call.primitive, call.start_index, call.count,
+                           call.indexed && !call.up_vertices && !call.up_indices && !call.tessellation},
+                          capture->followers);
   QueueCapture(capture);
 }
 

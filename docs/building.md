@@ -68,7 +68,8 @@ with the ME3 inputs `app\overrides.toml` and `app\perf_overrides.toml`, then run
 - **Stamp trap:** the codegen stamp fingerprints the inputs and the SDK version, not the generator binary. After a
   change in `sdk/src/codegen`, delete `app\generated\default\codegen.stamp` and run codegen again.
 - **New hooks:** after hooking a function the optimised code calls directly, run `python tools/direct_calls.py --redo`
-  (or codegen again), or the hook is silently bypassed.
+  (or codegen again), or the hook is silently bypassed. This also applies after updating the source: new hooks in
+  `app/me3_src/` need it.
 
 ## 4. The PC build (Vulkan through plume)
 
@@ -104,7 +105,8 @@ run time (`out\pc\shader_capture\*.bin`), translates every container and convert
 the `SHADER_CACHE_CPP`, `GLSL_DIR` and `DKSH_DIR` exports for step 6.
 
 A few dozen shaders are compiled by the game from HLSL while it runs and are in no file: play the PC build through
-some missions first, so they land in `shader_capture/`.
+some missions first, so they land in `shader_capture/`. The console writes the ones it misses to its own
+`shader_capture/`; copy those containers over too.
 
 ## 6. The Switch NRO (WSL)
 

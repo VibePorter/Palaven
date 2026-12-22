@@ -26,6 +26,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <mutex>
 #include <string_view>
 
 REXCVAR_DEFINE_BOOL(mnk_mode, false, "Input", "Enable keyboard/mouse controller emulation");
@@ -285,6 +288,24 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
     static const auto start = std::chrono::steady_clock::now();
     const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     uint16_t b = 0; uint8_t lt = 0, rt = 0; int32_t lx = 0, ly = 0, rx = 0, ry = 0;
+    // me3-nx (2026-12-22): SA2_AUTO_INPUT="@<path>" reads the script from that file and again as it grows, so a test can
+    // be steered while it runs. Append one item per press ("0:A;" = as soon as it is seen); never remove items.
+    std::string live;
+    if (*script == '@') {
+      static std::mutex live_mutex;
+      static std::string live_text;
+      static double live_read = -1.0;
+      std::lock_guard live_lock(live_mutex);
+      if (live_read < 0.0 || t - live_read >= 0.1) {
+        live_read = t;
+        std::ifstream file(script + 1, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        const size_t whole = text.rfind(';');  // a half-written item waits
+        if (whole != std::string::npos && whole + 1 > live_text.size()) live_text = text.substr(0, whole + 1);
+      }
+      live = live_text;
+      script = live.c_str();
+    }
     std::string_view rest(script);
     // me2-nx-deko (2026-11-06): a press is held until the game has read it on 3 frames (reads at least 25 ms apart) as
     // well as for its time: the game reads the pad once a frame, and a 0.25 s press inside one long frame (streaming

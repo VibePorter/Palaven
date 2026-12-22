@@ -7,8 +7,10 @@
 | `me3.log` (next to the NRO) | the runtime log. It **appends** across sessions: each session starts with a `[me2-deko] ... built <date> <time>` line, which also identifies the NRO |
 | `deko3d.log` | renderer log; `uam` compile lines there mean a shader pipeline was built while the game ran (a stall) |
 | `logs/rex/rex_profile.log` | the periodic performance report ([measuring.md](measuring.md)) |
+| `logs/rex/rex_freezes.log` | thread stacks during a freeze, with `switch_profile_freeze_ms` set |
 
-Useful tags: `[me3]`, `[me3-queries]`, `[me3-occlusion]`, `[tex-stream]`, `[null-tex]`, `[clock]`, `[achievements]`.
+Useful tags: `[me3]`, `[me3-queries]`, `[me3-occlusion]`, `[tex-stream]`, `[null-tex]`, `[clock]`, `[achievements]`,
+`[base-batch]`, `[light-walk]`, `[instancing]`, `[game-draws]`, `[renut A/B]`.
 
 In **Ryujinx** logs land in `sdmc:/switch/me3-nx/` of Ryujinx's SD folder, and Ryujinx's own log
 (`Logs/Ryujinx_*.log`) has the guest stack of a crash ("`Guest stack trace`" with offsets into the NRO). Set

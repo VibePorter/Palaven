@@ -88,6 +88,10 @@ const ShaderCacheEntry *FindShaderEntry(uint64_t hash) {
   return (it != end && it->hash == hash) ? it : nullptr;
 }
 
+const ShaderCacheEntry *FindInstancedEntry(uint64_t hash) {
+  return FindShaderEntry(hash ^ 0x4D4533494E535431ull);
+}
+
 void ShaderBoolSpecMask(const ShaderCacheEntry &entry, uint32_t mask[8]) {
   std::fill(mask, mask + 8, 0u);
 #if defined(PLUME_DEKO3D)

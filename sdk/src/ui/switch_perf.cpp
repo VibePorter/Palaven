@@ -46,6 +46,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -1071,6 +1072,51 @@ FpcrCost MeasureFpcrCost(u64 tick_freq) {
   return {loop(1) - empty, loop(2) - empty, loop(3) - empty};
 }
 
+// ME3 (2026-12-22, switch_profile_freeze_ms): the samples of one freeze (no presented picture for at least that long)
+// to logs/rex/rex_freezes.log, at once: every thread, how much of the time it sat in the kernel, its commonest stacks.
+// Sampling only runs inside a freeze, so normal play is not slowed.
+void WriteFreeze(double seconds, u64 frame, int number) {
+  RexSwitchEnsureLogDir();
+  FILE* f = std::fopen((std::string(RexSwitchLogDir()) + "rex_freezes.log").c_str(), number == 1 ? "w" : "a");
+  if (!f) return;
+  char when[32] = "?";
+  const std::time_t wall = std::time(nullptr);
+  if (const std::tm* tm = std::localtime(&wall)) std::strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", tm);
+  if (number == 1) std::fprintf(f, "image 0x%016" PRIx64 ", code up to 0x%016" PRIx64 "\n", g_base, g_text_hi);
+  std::fprintf(f, "\n== freeze %d: over at %s, %.2f s without a new picture after frame %" PRIu64 ", %zu samples ==\n",
+               number, when, seconds, frame, g_sample_count);
+  for (size_t i = 0; i < kMaxThreads; ++i) {
+    std::vector<const Sample*> all;
+    size_t waiting = 0;
+    for (size_t k = 0; k < g_sample_count; ++k) {
+      if (g_samples[k].slot != i) continue;
+      all.push_back(&g_samples[k]);
+      waiting += AfterSvc(g_samples[k].pc) ? 1 : 0;
+    }
+    if (all.empty()) continue;
+    std::fprintf(f, "-- thread \"%s\": %zu samples, %.0f%% waiting in the kernel\n",
+                 g_slots[i].name[0] ? g_slots[i].name : "?", all.size(), double(waiting) * 100.0 / double(all.size()));
+    const auto order = [](const Sample* a, const Sample* b) { return std::memcmp(a->frames, b->frames, sizeof(a->frames)); };
+    std::sort(all.begin(), all.end(), [&](const Sample* a, const Sample* b) { return order(a, b) < 0; });
+    std::vector<std::pair<const Sample*, u32>> stacks;
+    for (const Sample* m : all) {
+      if (stacks.empty() || order(stacks.back().first, m) != 0) stacks.push_back({m, 1});
+      else ++stacks.back().second;
+    }
+    std::sort(stacks.begin(), stacks.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    for (size_t k = 0; k < stacks.size() && k < 8; ++k) {
+      std::fprintf(f, "   %5.1f%%  stack ", double(stacks[k].second) * 100.0 / double(all.size()));
+      PrintAddr(f, stacks[k].first->pc);
+      for (size_t j = 0; j < kFrames && stacks[k].first->frames[j]; ++j) {
+        std::fputs(" <- ", f);
+        PrintAddr(f, stacks[k].first->frames[j]);
+      }
+      std::fputc('\n', f);
+    }
+  }
+  std::fclose(f);
+}
+
 void ProfilerMain(void*) {
   const u64 tick_freq = armGetSystemTickFreq();
 
@@ -1171,10 +1217,41 @@ void ProfilerMain(void*) {
   if (report) Report(1, tick_freq, counters_last, "startup");
   report_start = armGetSystemTick();
 
+  // ME3 (2026-12-22): see WriteFreeze. Not together with the constant sampling: they share the sample buffer.
+  const u64 freeze_ms =
+      sample_stacks ? 0 : u64(std::max(0, std::atoi(rex::cvar::GetFlagByName("switch_profile_freeze_ms").c_str())));
+  constexpr u64 kFreezeFirstFrame = 600;    // not the start-up
+  constexpr int kMaxFreezes = 40;           // a session's file stays small
+  constexpr size_t kFreezeSamples = 15000;  // about 15 s: a loading screen needs no more
+  u64 freeze_frame = 0, freeze_since = armGetSystemTick(), last_wake = freeze_since;
+  bool in_freeze = false;
+  int freezes = 0;
+
   size_t rr = 0;
   size_t mode_index = 0;
   while (true) {
-    __real_svcSleepThread(sample_stacks ? kSampleIntervalNs : kPassiveIntervalNs);
+    __real_svcSleepThread(sample_stacks || (in_freeze && g_sample_count < kFreezeSamples) ? kSampleIntervalNs
+                                                                                         : kPassiveIntervalNs);
+    if (freeze_ms > 0 && freezes < kMaxFreezes) {
+      const u64 t = armGetSystemTick();
+      const u64 frame = g_counters[0].load(std::memory_order_relaxed);
+      const bool asleep = t - last_wake > tick_freq;  // this thread did not run either: HOME or sleep, not a freeze
+      last_wake = t;
+      if (frame != freeze_frame || asleep) {
+        if (in_freeze && !asleep) {
+          WriteFreeze(double(t - freeze_since) / double(tick_freq), freeze_frame, ++freezes);
+          last_wake = armGetSystemTick();  // the card writes above are not sleep
+        }
+        if (in_freeze) g_sample_count = 0;
+        in_freeze = false;
+        freeze_frame = frame;
+        freeze_since = last_wake;
+      } else if (!in_freeze && frame >= kFreezeFirstFrame && t - freeze_since >= freeze_ms * tick_freq / 1000) {
+        in_freeze = true;
+        g_sample_count = 0;
+      }
+    }
+    const bool sampling = sample_stacks || (in_freeze && g_sample_count < kFreezeSamples);
 
     // me2-nx-deko (2026-10-31, switch_profile_stacks_top): with a focus set (the busiest threads of the last report)
     // every one of them is sampled at each tick; before the first report (no set yet), and without it, one thread of all
@@ -1184,7 +1261,7 @@ void ProfilerMain(void*) {
       for (const auto& s : g_slots) focused = focused || s.focus;
     }
     size_t sampled_this_tick = 0;
-    for (size_t tries = 0; sample_stacks && tries < kMaxThreads; ++tries) {
+    for (size_t tries = 0; sampling && tries < kMaxThreads; ++tries) {
       const size_t idx = rr;
       rr = (rr + 1) % kMaxThreads;
       Slot& s = g_slots[idx];
@@ -1232,7 +1309,7 @@ void ProfilerMain(void*) {
       tlb_test_done = true;
       RexGmLatencyTest([](const char* line) { std::fprintf(stderr, "%s\n", line); });
     }
-    if (report && now - report_start >= report_seconds * tick_freq) {
+    if (report && !in_freeze && now - report_start >= report_seconds * tick_freq) {
       Report(now - report_start, tick_freq, counters_last, kModes[mode_index].name);
       if (g_ab_active.load(std::memory_order_relaxed)) {
         mode_index = (mode_index + 1) % kModeCount;

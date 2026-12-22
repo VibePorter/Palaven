@@ -457,10 +457,25 @@ REXCVAR_DEFINE_INT32(banjo_renut_ab_target, 0, "Banjo",
 #endif
                      "207 me3_occlusion_cpu (ME3 2026-12-18): the configured raster mode vs mode 0, the game's own GPU "
                      "occlusion queries (the true control; 198 only answers 'visible'), latched per view. "
+                     "208 me3_umbra_latent (ME3 2026-12-22): Umbra's tests answered from earlier frames' GPU counts vs "
+                     "'visible' (the counts are still collected in the off half). "
+                     "209 me3_umbra_retest (ME3 2026-12-22): Umbra test boxes skipped by the retest rules vs all drawn. "
+                     "210 me3_umbra_cpu (ME3 2026-12-22): the CPU depth grid answers its decided tests vs not. "
+                     "211 me3_prepass_batch (ME3 2026-12-22): static prepass meshes drawn in groups vs one by one. "
+                     "212-218 the game's graphics switches (ME3 2026-12-22, me3_gfx_switches.cpp): me3_game_aa, "
+                     "me3_composite_lights, me3_dominant_shadows, me3_light_env_shadows, me3_ambient_occlusion, "
+                     "me3_film_grain, me3_light_shafts: the cvar's value vs the game's. "
+                     "219 me3_base_batch (ME3 2026-12-22): static meshes of the main colour pass in groups vs one by one; 220 "
+                     "me3_base_batch_textures, those with light map textures. "
+                     "221 me3_light_lists (ME3 2026-12-22): only the lights that matter per object vs all linked ones. "
+                     "222 me3_instancing (ME3 2026-12-22): copies of one mesh in the prepass groups in one draw call vs one each. "
+                     "223 me3_instancing_base (ME3 2026-12-22): the same in the main colour pass (baked light per vertex). "
+                     "224 rotates 225/208/211/222/219/220/223/212 with fixed five-second halves (ME3 2026-12-22, B81); 225 all of "
+                     "208, 211-223, 226-229, 231-235 together. 235 me3_base_batch_textures2. 237 is 232-235 together. 236 rotates 237/235/234/232/233, 40 s each. 232 me3_native_mesh_params. 233 me3_native_umbra_tests. 234 me3_native_material. 227 me3_native_setters: the draws' state setters native. 228 me3_ring_relaxed_wake. 229 me3_constants_skip_same. 230 rotates 225/226/221/227/228/229/231/193. 231 me3_blocks_skip_same. 226 me3_umbra_shapes: Umbra tests that are no plain box answered vs visible. "
                      "Otherwise the part is "
                      "switched off and on every banjo_renut_ab_s seconds; the \"[renut A/B]\" line every 10 s gives "
                      "both halves' frame rate, render thread and GPU time")
-    .range(0, 207);
+    .range(0, 237);
 REXCVAR_DEFINE_INT32(banjo_renut_ab_s, 4, "Banjo", "Renut's renderer: the half-period of banjo_renut_ab_target, in seconds")
     .range(1, 60);
 REXCVAR_DEFINE_BOOL(banjo_renut_push_point_only, true, "Banjo/Enhancements",
@@ -707,13 +722,20 @@ struct Stats {
   unsigned sweep_report = 0;
   int Target(int configured) const {
     constexpr int targets[] = {193, 194, 191, 189, 190, 196, 201, 202, 205};
+    constexpr int b81[] = {225, 208, 211, 222, 219, 220, 223, 212};  // ME3 (2026-12-22): all together, then one by one
+    if (configured == 224) return b81[sweep_report % 8];
+    constexpr int b82[] = {225, 226, 221, 227, 228, 229, 231, 193};  // ME3 (2026-12-22): B82's new parts
+    if (configured == 230) return b82[sweep_report % 8];
+    constexpr int b83[] = {237, 235, 234, 232, 233};  // ME3 (2026-12-22): B83's new parts, 40 s each (eight 5 s halves)
+    if (configured == 236) return b83[sweep_report / kB83Reports % 5];
     if (configured == 206) return targets[sweep_report % 9];
     if (configured == 203) return targets[sweep_report % 8];
     return configured == 195 ? targets[sweep_report % 5] : configured;
   }
+  static constexpr unsigned kB83Reports = 4;  // the ten-second reports 236 gives a part before its one line
   int ReverseOrder(int configured) const {
     // Eight targets would otherwise always see the same order on every visit.
-    return (sweep_report ^ (configured == 203 ? sweep_report / 8 : 0u)) & 1;
+    return (sweep_report ^ (configured == 203 || configured == 224 || configured == 230 ? sweep_report / 8 : 0u)) & 1;
   }
   std::chrono::steady_clock::time_point half_start{};
 };
@@ -759,6 +781,33 @@ const char *AbName(int target) {
   case 197: return "me3_occlusion_worker";
   case 198: return "me3_occlusion_cpu";
   case 207: return "me3_occlusion_cpu (mode vs 0)";  // ME3 (2026-12-18)
+  case 208: return "me3_umbra_latent";               // ME3 (2026-12-22)
+  case 209: return "me3_umbra_retest";               // ME3 (2026-12-22)
+  case 210: return "me3_umbra_cpu";                  // ME3 (2026-12-22)
+  case 211: return "me3_prepass_batch";              // ME3 (2026-12-22)
+  case 212: return "me3_game_aa";                    // ME3 (2026-12-22): 212-218, me3_gfx_switches.cpp
+  case 213: return "me3_composite_lights";
+  case 214: return "me3_dominant_shadows";
+  case 215: return "me3_light_env_shadows";
+  case 216: return "me3_ambient_occlusion";
+  case 217: return "me3_film_grain";
+  case 218: return "me3_light_shafts";
+  case 219: return "me3_base_batch";
+  case 220: return "me3_base_batch_textures";
+  case 221: return "me3_light_lists";
+  case 222: return "me3_instancing";
+  case 223: return "me3_instancing_base";
+  case 225: return "all of 208 211-223, 226-229, 231-235";
+  case 226: return "me3_umbra_shapes";
+  case 227: return "me3_native_setters";
+  case 228: return "me3_ring_relaxed_wake";
+  case 229: return "me3_constants_skip_same";
+  case 231: return "me3_blocks_skip_same";
+  case 232: return "me3_native_mesh_params";
+  case 233: return "me3_native_umbra_tests";
+  case 234: return "me3_native_material";
+  case 235: return "me3_base_batch_textures2";
+  case 237: return "all of 232-235";
   case 199: return "me3_occlusion_early";
   case 202: return "me3_delta_fold40";
   case 201: return "me3_delta_multiload";
@@ -816,7 +865,7 @@ void StatsGameFrame() {
   const int configured = REXCVAR_GET(banjo_renut_ab_target);
   const int target = g_stats.Target(configured);
   const double since = std::chrono::duration<double>(now - g_stats.last_report).count();
-  if (configured == 195 || configured == 203 || configured == 206) {
+  if (configured == 195 || configured == 203 || configured == 206 || configured == 224 || configured == 230 || configured == 236) {
     // Each target gets both orders in two complete rotations.
     g_stats.half = int(since < 5.0) ^ g_stats.ReverseOrder(configured);
   } else if (target && std::chrono::duration<double>(now - g_stats.half_start).count() >= double(REXCVAR_GET(banjo_renut_ab_s))) {
@@ -894,13 +943,15 @@ void StatsGameFrame() {
                          h.render_frames ? h.render_ms / double(h.render_frames) : 0.0,
                          h.gpu_frames ? h.gpu_ms / double(h.gpu_frames) : 0.0, h.seconds);
     };
-    REXLOG_INFO("[renut A/B] {} (target {}): on {}; off {}", AbName(target), target, line(on), line(off));
-    if (configured == 195 || configured == 203 || configured == 206) {
+    const bool collecting = configured == 236 && (g_stats.sweep_report + 1) % Stats::kB83Reports != 0;
+    if (!collecting)
+      REXLOG_INFO("[renut A/B] {} (target {}): on {}; off {}", AbName(target), target, line(on), line(off));
+    if (configured == 195 || configured == 203 || configured == 206 || configured == 224 || configured == 230 || configured == 236) {
       ++g_stats.sweep_report;
       g_stats.half = 1 ^ g_stats.ReverseOrder(configured);
       REXLOG_INFO("[me3-sweep] next target {}, {} first", g_stats.Target(configured), g_stats.half ? "on" : "off");
     }
-    g_stats.halves[0] = g_stats.halves[1] = {};
+    if (!collecting) g_stats.halves[0] = g_stats.halves[1] = {};
   }
   ReportNvk();
   record::Report(static_cast<int>(since + 0.5));  // banjo_renut_record_worker (package 28b)
@@ -1123,6 +1174,15 @@ bool Me3NativeConstantsAbOn() { return g_ab_off.load(std::memory_order_relaxed) 
 bool Me3RingShortDrawAbOn() { return g_ab_off.load(std::memory_order_relaxed) != 191; }
 bool Me3RasterWorkerOn() { return g_ab_off.load(std::memory_order_relaxed) != 197; }
 bool Me3RasterModeAbOn() { return g_ab_off.load(std::memory_order_relaxed) != 207; }  // ME3 (2026-12-18)
+// ME3 (2026-12-22): 208, 211-223 and 226 ask here; 225 switches all of them.
+bool Me3AbTargetOn(int target) {
+  const int off = g_ab_off.load(std::memory_order_relaxed);
+  return off != target && off != 225 && !(off == 237 && target >= 232 && target <= 235);
+}
+bool Me3PrepassBatchAbOn() { return Me3AbTargetOn(211); }  // ME3 (2026-12-22)
+bool Me3UmbraLatentAbOn() { return Me3AbTargetOn(208); }  // ME3 (2026-12-22)
+bool Me3UmbraRetestAbOn() { return g_ab_off.load(std::memory_order_relaxed) != 209; }  // ME3 (2026-12-22)
+bool Me3UmbraCpuAbOn() { return g_ab_off.load(std::memory_order_relaxed) != 210; }     // ME3 (2026-12-22)
 bool Me3RasterAnswersOn() { return g_ab_off.load(std::memory_order_relaxed) != 198; }
 bool Me3RasterEarlyOn() { return g_ab_off.load(std::memory_order_relaxed) != 199; }
 bool Me3RasterLateLodOn() { return g_ab_off.load(std::memory_order_relaxed) != 200; }

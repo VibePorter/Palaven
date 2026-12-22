@@ -332,7 +332,13 @@ int main(int argc, char** argv) {
       size_t good = 0;
       for (size_t k = 0; k < nblocks; ++k) {
         const uint32_t bc = BE(&d[hdr + k * 8]), bu = BE(&d[hdr + k * 8 + 4]);
-        bool block_ok = Lzo(&d[data], bc, out.data() + produced, bu);
+        // ME3 (2026-12-22): a block whose two sizes are equal is stored as it is (the engine copies it). Decoding it
+        // failed and left zeros, and every shader in or across it was lost (8 shaders captured on the console).
+        bool block_ok = bc == bu;
+        if (block_ok)
+          std::memcpy(out.data() + produced, &d[data], bu);
+        else
+          block_ok = Lzo(&d[data], bc, out.data() + produced, bu);
 #ifdef SCAN_LZX
         if (!block_ok) {  // Lzo's partial output out, so a failed Lzx leaves its decoded frames and zeros after them
           std::fill(out.begin() + produced, out.begin() + produced + bu, uint8_t(0));

@@ -299,6 +299,18 @@ class Me2App : public rex::ReXApp {
            "me3_prepass_umbra_cut = 0\nme3_occlusion_umbra_skip = false\n"
            // 2026-12-18: live A/B reproduced missing models; CPU answers off pending repro audit.
            "me3_occlusion_cpu = 0\nme3_occlusion_probe = false\n"
+           // ME3 (2026-12-22): Lazarus's latent Umbra answers (me3_occlusion_queries.cpp), off until the PC / console A/B
+           // (run_me3_umbra_latent.bat: 2 with banjo_renut_ab_target = 208). Lazarus's shipped tuning is the cvar default.
+           "me3_umbra_latent = 0\nme3_umbra_retest_frames = 1\nme3_umbra_retest_occluded = 1\nme3_umbra_cpu = 0\n"
+           // ME3 (2026-12-22): static prepass meshes in groups (me3_prepass_batch.cpp), off until the PC / console A/B (211).
+           "me3_prepass_batch = false\n"
+           // ... and the main colour pass's (me3_base_batch.cpp), off until the PC / console A/B (219).
+           "me3_base_batch = false\n"
+           "me3_base_batch_textures = false\n"
+           "me3_base_batch_textures2 = false\n"  // the third list, 829D5278 (235)
+           // ... and copies of one mesh in a prepass group in one draw call (backend/queued.cpp), off until the A/B (222).
+           "me3_instancing = false\n"
+           "me3_instancing_base = false\n"
            "me3_occlusion_worker = true\nme3_occlusion_strict = true\n"
            "me3_occlusion_cell_conservative = true\n"
            "me3_occlusion_geometry_guard = true\n"
@@ -308,6 +320,7 @@ class Me2App : public rex::ReXApp {
            "me3_occlusion_raster_tris = 3000\nme3_occlusion_raster_min_px = 64.0\n"
            "me3_occlusion_raster_min_px_per_tri = 2.0\nme3_occlusion_raster_bias = 0.05\n"
            "me3_ring_short_draw = false\n"
+           "me3_ring_relaxed_wake = false\nme3_native_setters = false\nme3_native_mesh_params = false\nme3_native_umbra_tests = false\nme3_native_material = false\nme3_constants_skip_same = false\nme3_blocks_skip_same = false\n"
            "me3_register_cache = false\nme3_register_cache_verify = true\n"
            "me3_validate_root = true\nme3_module_errors = true\nme3_stfs_eof = true\n"
            "me3_physical_one_lock = true\n"
@@ -332,6 +345,7 @@ class Me2App : public rex::ReXApp {
            "banjo_renut_heap_walk_every = 0\n"
            "me3_title_hd = true\nme3_title_hd_height = 480\n"  // 2026-12-18: main-menu scene at 480p at least (sa2_render_height_* is 360)
            "me3_switch_button_icons = true\n"
+           "me3_interrupt_paragon_colour = true\n"  // 2026-12-22: ZL keeps letters + glow (was one flat cyan)
            "me3_switch_start_prompt = true\n"
            "me3_switch_controller_label = true\n"
            "me3_thread_retry = true\nme3_ring_stalls = true\n"
@@ -370,6 +384,13 @@ class Me2App : public rex::ReXApp {
            "me2_renut_fixed16_resolve_range = false\n"
            // UE3's colour-grading LUT target (Dunwall: 32x16) must not be scaled with the scene.
            "renut_unscaled_max_size = 32\n"
+           // ME3 (2026-12-22, from the Dunwall port; work/ui_sharpness_1222.md): the HUD / menus stay at 720p over a
+           // lower scene. A final-pass starter that was dropped (its pass went on to another target) is learned again
+           // after 1 frame (16 at most after many drops), not 60 (960): the UI was at the scene's resolution meanwhile.
+           "me2_renut_ui_starter_relearn_frames = 1\n"
+           // ME3's Bink pixel shader is Dunwall's (82C1EB5CB44C4911: Y, Cr, Cb textures): movies start the final pass
+           // at its own resolution instead of the scene's + upscale. ME2's (6056A9EA495B443E) is not in ME3.
+           "me2_renut_ui_native_starters = \"82C1EB5CB44C4911\"\n"
            // ME3 (2026-12-12, ultimate base port 59, the base's rumble default): the game's vibration reaches the
            // controllers. The SDK's input_rumble is off (ME2 turns it on in its profile tomls; ME3 has none), so ME3
            // sent only zero vibration; the Switch driver already plays the two motors as HD rumble, and SDL / XInput

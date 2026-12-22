@@ -59,7 +59,39 @@ struct DrawCall {
   u32 up_vertex_count = 0;
   const u8 *up_indices = nullptr;
   bool up_indices_32 = false;
+
+  // ME3 (2026-12-22, me3_instancing): not 0: this many copies of the mesh in one draw, by the vertex shader's instanced
+  // copy; copy i's world matrix is at c(kInstanceRegister + 4 * i) instead of c6-c9.
+  u32 instances = 0;
+  // me3_instancing_base: the colour pass's copies: kBaseInstanceRegisters registers each (c6-c14), and the buffer their
+  // baked light is read from (InstanceLightMaps).
+  plume::RenderBuffer *instance_buffer = nullptr;
+  u32 instance_buffer_bytes = 0;
 };
+constexpr u32 kBaseInstanceRegisters = 9, kMaxBaseInstances = 26;  // c16-c249; the shaders have literals from c252 on
+// ME3 (2026-12-22, me3_instancing_base): where the copies of one mesh have their baked light. Open: whether the device's
+// draw is one the instanced copies of its vertex shader take (the shader, the declaration, the back end). Find: the light map
+// of the copy whose bytes the device has now, when its host copy is made and current. Requires State().mutex.
+struct InstanceLightMap {
+  plume::RenderBuffer *buffer = nullptr;
+  u32 buffer_bytes = 0;
+  u32 block = 0;  // the offset / 256
+};
+class InstanceLightMaps {
+public:
+  bool Open(const u8 *device_state, const DrawCall &call, u32 stream);
+  bool Find(const u8 *device_state, const DrawCall &call, InstanceLightMap &out);
+
+private:
+  const void *vs_ = nullptr, *declaration_ = nullptr;
+  const u32 *strides_ = nullptr;
+  u32 stream_ = 0, first_vertex_ = 0, vertex_range_ = 0;
+};
+constexpr u32 kInstanceRegister = 16, kMaxMeshInstances = 60;
+// Whether the device's vertex shader has an instanced copy (built on first use). Requires State().mutex.
+bool InstancedShaderReadyLocked(const u8 *device_state);
+// me3_instancing_census: the device's shader hashes and its declaration's elements as text.
+std::string DescribeDrawShadersLocked(const u8 *device_state, bool elements);
 
 // Reads the guest vertex buffers (and vertex fetch buffers) the draws recorded
 // since the last call use into their host copies. Draws leave the reads for
@@ -241,6 +273,7 @@ extern uint32_t g_occlusion_capture_resolve;  // which full-size depth resolve o
 void OcclusionDepthViewLocked(const float view_projection[16], uint64_t frame);
 void OcclusionDepthCollectLocked(uint32_t slot);
 std::shared_ptr<const OcclusionDepthGrid> OcclusionDepthLatest();
+uint64_t OcclusionDepthCaptures();  // ME3 (2026-12-22, me3_umbra_cpu report): reductions dispatched so far
 
 // ME2 (2026-10-28, me2_renut_repeat_draws): chain draws DrawStateLocked made as a repeat of the previous one (the same
 // device: only the geometry, the query and the draw recorded), for the 10 s log.

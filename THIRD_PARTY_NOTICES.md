@@ -5,6 +5,16 @@
 Palaven (Mass Effect 3, Xbox 360 TU6 → Switch) is a port of the [Lazarus](https://github.com/VibePorter/Lazarus) Mass Effect 2 project
 and inherits everything listed below.
 
+Projects Palaven adds on top of those:
+
+| Project | Used for | License |
+|---|---|---|
+| [renut_nx_ultimate_base](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base) by ChanseyIsTheBest | Renderer, SDK and code generator changes ported to ME3 (marked "ultimate base" / "ultimate port" in the code) | GPL-3.0, BSD-3-Clause (SDK parts) |
+| [mp3-nx](https://github.com/VasilkovND/mp3-nx) by VasilkovND | SDK fixes: XMA write-back, package reads, unregistered-call traces | BSD-3-Clause (SDK parts) |
+| [mirrorsedge-nx](https://github.com/etonedemid/mirrorsedge-nx) by etonedemid | The `NtOpenFile` share-access fix in the SDK | see that repository |
+| [watchdogs-nx](https://github.com/BanhMi93P/watchdogs-nx) by BanhMi93P | A deko3d option in plume, by way of the ultimate base | GPL-3.0 |
+| [Gibbed.MassEffect2](https://github.com/gibbed/Gibbed.MassEffect2) by Rick (gibbed) | The ME2 save layout for the import: `app/me3_src/me3_me2_save_schema.inc` is generated from its sources, and `tools/me3/me2_import/gibbed` holds the ones it needs | zlib |
+
 ## Lazarus
 
 Lazarus (Mass Effect 2, Xbox 360 TU2 → Switch) is a port of [mgr-nx-deko](https://github.com/tuancapoo/mgr-nx-deko)

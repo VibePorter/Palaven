@@ -12,6 +12,7 @@
  * guest objects; the host side is kept per object address, keyed by the same
  * container hash.
  */
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
@@ -31,6 +32,11 @@
 #include "renut_engine/gpu/render/pipeline.h"
 #include "renut_engine/gpu/render/shader_library.h"
 #include "renut_engine/gpu/backend/video.h"
+
+// ME3 (2026-12-22): set by app/me3_src/me3_shader_origin.cpp when its trace is on; null otherwise.
+std::atomic<void (*)(const uint8_t *container, size_t size, uint64_t hash, uint32_t shader_va, uint32_t physical_va,
+                     bool pixel, bool in_cache)>
+    g_shader_origin_trace{nullptr};
 
 using namespace renut::gpu;
 
@@ -274,6 +280,7 @@ u32 CreateShaderRecord(const be_u32 *function, bool pixel) {
   if (!shader->entry)
     CaptureMissingShader(container, pixel, shader->hash);
   PipelineShaderLoaded(shader->entry);
+  PipelineShaderLoaded(FindInstancedEntry(shader->hash));  // ME3 (me3_instancing)
   // Draws before it may have found no shader at the address (FindShaderLocked).
   render_thread::Queue([va = shader->self_va] { ForgetShader(va); });
   return shader->self_va;
@@ -303,8 +310,12 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
   std::memcpy(container.data() + virtual_size, physical, physical_size);
   const uint64_t hash = HashShaderContainer(container.data());
   const RecordKind kind = pixel ? RecordKind::PixelShader : RecordKind::VertexShader;
+  const bool in_cache = FindShaderEntry(hash) != nullptr;
+  // ME3 (2026-12-22): me3_shader_origin.cpp's trace, when it is on.
+  if (const auto trace = g_shader_origin_trace.load(std::memory_order_acquire))
+    trace(container.data(), container.size(), hash, shader_va, physical_va, pixel, in_cache);
   // Captured here, where its container is at hand, only when the cache lacks it.
-  if (!FindShaderEntry(hash))
+  if (!in_cache)
     CaptureMissingShader(container.data(), pixel, hash);
 
   // In order with the draws that use it (render thread).
@@ -322,6 +333,7 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
     shader->hash = hash;
     shader->entry = FindShaderEntry(hash);
     PipelineShaderLoaded(shader->entry);
+    PipelineShaderLoaded(FindInstancedEntry(hash));  // ME3 (me3_instancing)
   });
 }
 

@@ -51,14 +51,17 @@
 // me3_occlusion_queries (default on): the above. Off: every occlusion query answers "visible" (me3_hooks.cpp's stub).
 
 #include <algorithm>
+#include <array>
 #include "me3_occlusion_audit.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -83,6 +86,7 @@
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/surfaces.h"  // ResolutionScale (me3_occlusion_queries_scale 0)
 #include "me2_src/me2_occlusion_view.h"         // ME2's camera-cut detector (header only)
+#include "me2_src/me2_occlusion_bounds.h"       // ME3 (2026-12-22, me3_umbra_latent): ME2's test-box bounds (header only)
 
 // ME3 (2026-12-13, occlusion queries port): the cvars (ME2's me2_occlusion_* of the same role, ME2's defaults).
 REXCVAR_DEFINE_BOOL(me3_occlusion_queries, true, "ME3/Occlusion",
@@ -150,11 +154,137 @@ REXCVAR_DEFINE_INT32(me3_occlusion_queries_report_s, 10, "ME3/Occlusion",
     .range(0, 3600)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// ME3 (2026-12-22, me3_umbra_latent): a port of Lazarus's (ME2's) me2_occlusion_umbra_latent (app/me2_src/
+// me2_occlusion.cpp), which Lazarus ships on (config/profiles/*/me2.toml: key 3, latent_frames 10, rot 0.5, move 500,
+// still_frames 0, confirm 2). Umbra reads its tests in the resolveVisibility call that issued them, before the GPU has
+// drawn them, so every read here was "not ready, same frame" -> visible (99.1 % of 37.7 M reads, B72 console logs
+// 2026-12-20/21) while the same tests' counts, tallied a frame or more later, said occluded for 71 % of them (82 % in the
+// windows under 25 fps). With this on, each test is keyed by its box (the centre, 8 units, as Lazarus's key 3), its GPU
+// count is collected when it arrives, and Umbra's read answers the newest count of the same key within the camera rules
+// below, else 'visible'. The code defaults are Lazarus's shipped values (its code defaults differ: see me2_occlusion.cpp).
+REXCVAR_DEFINE_INT32(me3_umbra_latent, 0, "ME3/Occlusion",
+                     "Umbra's occlusion tests answered from earlier frames' GPU counts of the same test box (Lazarus's "
+                     "me2_occlusion_umbra_latent): 0 = off, 1 = shadow (counted and audited, Umbra still gets "
+                     "'visible'), 2 = answer Umbra. Needs me3_occlusion_queries; inert with me3_occlusion_cpu 2 and in "
+                     "the off half of A/B target 190 / 208")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_umbra_latent_frames, 10, "ME3/Occlusion",
+                     "me3_umbra_latent: how many frames old a test box's GPU count may be to answer a read")
+    .range(1, 60)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_umbra_latent_confirm, 2, "ME3/Occlusion",
+                     "me3_umbra_latent: fresh zero-count frames required to start hiding a box (at least 2); any "
+                     "positive count makes it visible at once")
+    .range(1, 8)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(me3_umbra_latent_rot, 0.5, "ME3/Occlusion",
+                      "me3_umbra_latent: an 'occluded' count is used only if no view rotation element changed by more "
+                      "than this since its issue (Lazarus ships 0.5)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(me3_umbra_latent_move, 500.0, "ME3/Occlusion",
+                      "me3_umbra_latent: ... and the camera moved less than this (world units; Lazarus ships 500)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_umbra_latent_turn, true, "ME3/Occlusion",
+                    "me3_umbra_latent: an 'occluded' count stays valid while the camera only turned (moved at most "
+                    "me3_umbra_latent_move) if the box was wholly on screen at the count")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_umbra_latent_turn_frames, 150, "ME3/Occlusion",
+                     "me3_umbra_latent_turn: an 'occluded' count older than latent_frames stays valid up to this many "
+                     "frames when the camera has not moved, the box was wholly on screen at the count and left the "
+                     "screen since (turned away and back); 0 = off")
+    .range(0, 250)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_umbra_latent_still_frames, 0, "ME3/Occlusion",
+                     "me3_umbra_latent: an 'occluded' count older than latent_frames still answers up to this many "
+                     "frames while the camera stays within latent_still_rot / _move; <= latent_frames = off (Lazarus "
+                     "ships 0)")
+    .range(0, 250)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(me3_umbra_latent_still_rot, 0.15, "ME3/Occlusion",
+                      "me3_umbra_latent_still_frames: largest change of a view rotation element")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(me3_umbra_latent_still_move, 200.0, "ME3/Occlusion",
+                      "me3_umbra_latent_still_frames: largest camera movement (world units)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// ME3 (2026-12-22, me3_umbra_latent 2): Lazarus's retest skips (me2_occlusion_umbra_retest_frames / _occluded; shipped
+// 8 / 4: "+2-4 % fps, half the Umbra tests skipped, draws -11 %" in its 2026-11-03 console A/B). A skipped test draws no
+// box (command 5 runs without it) and its read answers the key's latent count. A/B target 209.
+REXCVAR_DEFINE_INT32(me3_umbra_retest_frames, 1, "ME3/Occlusion",
+                     "me3_umbra_latent 2: a test box last counted VISIBLE is drawn once every this many frames (the "
+                     "frame by its key); 1 = every frame")
+    .range(1, 8)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_umbra_retest_occluded, 1, "ME3/Occlusion",
+                     "me3_umbra_latent 2: a test box last counted OCCLUDED (the very box, the camera within ~3 degrees "
+                     "/ 50 units) is drawn once every this many frames; 1 = every frame")
+    .range(1, 8)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ME3 (2026-12-22): Lazarus's CPU depth grid (me2_occlusion_umbra_cpu with me2_occlusion_cpu_source 0 and _oldview).
+REXCVAR_DEFINE_INT32(me3_umbra_shapes, 0, "ME3/Occlusion",
+                     "me3_umbra_latent 2 for the tests that are not a plain box (flat, turned, other vertex counts), each known by "
+                     "its exact vertices and indices: 0 = off (always visible), 1 = counted and audited, still visible, 2 = "
+                     "answered while the camera stays, 3 = also in motion (single ones under wider camera limits; a group is hidden "
+                     "when each of its boxes is). '[me3-umbra-shapes]' lines; A/B target 226")
+    .range(0, 3)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_umbra_shapes_age, 0, "ME3/Occlusion",
+                     "me3_umbra_shapes: how many frames old an 'occluded' count of a single turned box may be while the camera "
+                     "stays within ~3 degrees / 50 units (Umbra re-tests those every ~30 frames); 0 = me3_umbra_latent_frames")
+    .range(0, 120)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_umbra_shapes_check, false, "ME3/Occlusion",
+                    "me3_umbra_shapes: '[me3-shape-gaps]' statistics, and tests / draws a frame per half of A/B target 226")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_umbra_cpu, 0, "ME3/Occlusion",
+                     "me3_umbra_latent: Umbra's test boxes also tested on the CPU against the GPU's scene depth of an "
+                     "earlier frame (a 128x72 grid, the box projected with that frame's camera): 0 = off, 1 = compare "
+                     "with the GPU counts only, 2 = answer the tests it decides (no box drawn; A/B target 210)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_umbra_cpu_reversed, true, "ME3/Occlusion",
+                    "me3_umbra_cpu: the host depth runs 1 (near) -> 0 (far) (UE3 on the Xbox flips the viewport's depth "
+                    "range; ME2: true)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(me3_umbra_cpu_bias, 0.0, "ME3/Occlusion",
+                      "me3_umbra_cpu: a box is occluded only if the occluders are nearer than its nearest point by more "
+                      "than this (normalized depth)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_umbra_cpu_max_age, 6, "ME3/Occlusion",
+                     "me3_umbra_cpu: a depth grid older than this many frames is not used")
+    .range(1, 60)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_umbra_cpu_grid, 1, "ME3/Occlusion",
+                     "me3_umbra_cpu: the grid: 0 = 64x36 cells, 1 = 128x72, 2 = 256x144")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(me3_umbra_cpu_occluder_max, 30000.0, "ME3/Occlusion",
+                      "me3_umbra_cpu: occluders farther than this (world units) are ignored (sky domes, backdrops)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_umbra_cpu_capture, 1, "ME3/Occlusion",
+                     "me3_umbra_cpu: which full-size depth resolve of a frame makes the grid: 1 = the first, N = the "
+                     "N-th, 0 = the frame's last")
+    .range(0, 8)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(me3_umbra_cpu_rot, 0.15, "ME3/Occlusion",
+                      "me3_umbra_cpu: the grid answers only while no view rotation element changed by more than this "
+                      "since its frame (ME3; Lazarus's grid had no such rule)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(me3_umbra_cpu_move, 200.0, "ME3/Occlusion",
+                      "me3_umbra_cpu: ... and the camera moved less than this since its frame (world units)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+extern std::atomic<uint64_t> g_me2_draws_total;  // hooks/draw.cpp: the game's draws
 extern std::atomic<uint64_t> g_sa2_game_frames;  // src/sa2_capture.cpp: counted at each guest Swap (d3d/hooks/device.cpp)
 
 namespace banjo::renut_gpu {
 bool Me3UmbraSkipOn();
 void Me3UmbraVisible();
+bool Me3AbTargetOn(int target);
+bool Me3UmbraLatentAbOn();  // ME3 (2026-12-22): A/B target 208
+bool Me3UmbraRetestAbOn();  // 209
+bool Me3UmbraCpuAbOn();     // 210
 }
 bool Me3UmbraReadSkipped();
 bool Me3BeginEarlyRaster(const uint8_t* base, uint32_t renderer);
@@ -649,11 +779,15 @@ int32_t CutVisibleFrames() {
   return n;
 }
 
+void LatentNoteView(const Me2OcclusionView& v, uint64_t frame);  // me3_umbra_latent (below)
+int LatentMode();
+void CpuNoteView(const uint8_t* base, uint32_t view, uint64_t frame, const Me2OcclusionView& current);
+
 // The renderer's first view (InitViews r3 = FSceneRenderer: views TArray +0x50 / +0x54, 0xFE0 bytes a view; view +0x60
 // ViewMatrix, +0xA0 ProjectionMatrix, +0x3C / +0x40 SizeX / SizeY as floats, read so by sub_82A12140). Only the main
 // view (the largest seen lately) and once a frame: scene captures (smaller views) would look like a cut every frame.
 void ObserveCamera(const uint8_t* base, uint32_t renderer) {
-  if (CutVisibleFrames() <= 0 || !Readable(renderer, 0x58)) return;
+  if ((CutVisibleFrames() <= 0 && !LatentMode()) || !Readable(renderer, 0x58)) return;
   const int32_t views = int32_t(LoadBE(base, renderer + 0x54));
   const uint32_t view = LoadBE(base, renderer + 0x50);
   if (views <= 0 || views > 16 || !Readable(view, 0xFE0)) return;
@@ -679,6 +813,8 @@ void ObserveCamera(const uint8_t* base, uint32_t renderer) {
   g_view_history.rot_cut = cut_rot;
   g_view_history.spike_factor = spike;
   const unsigned reason = g_view_history.Observe(current, frame);
+  LatentNoteView(current, frame);  // ME3 (2026-12-22, me3_umbra_latent): the camera rules' view history
+  CpuNoteView(base, view, frame, current);  // ME3 (2026-12-22, me3_umbra_cpu): the depth grid's camera
   // A cut is the camera turning or moving at once (or a frame gap), not a projection change alone (ME2 run 6: most
   // detections were zooms / FOV moves with the camera in place).
   if (reason & (Me2OcclusionViewHistory::kRotation | Me2OcclusionViewHistory::kPosition |
@@ -696,6 +832,1208 @@ void ObserveCamera(const uint8_t* base, uint32_t renderer) {
                   "spike): UE3's 'no pixels' reads answer visible for {} frames; {} so answered so far",
                   frame, reason, CutVisibleFrames(), st_cut_overrides.load(std::memory_order_relaxed));
   }
+}
+
+// ---- me3_umbra_latent (ME3 2026-12-22; a port of Lazarus's me2_occlusion_umbra_latent) ------------------------------
+// Everything here runs on UE3's render thread: the probe logged commands 5 / 6, the per-view call and InitViews on
+// 'RenderingThread', and Umbra's views loop sub_82AC56D0 is called only from InitViews sub_82A098C0, after the camera
+// observer above (so this frame's view is kept before Umbra's first test). ME2 -> ME3: ME2 keyed each test at opcode 131
+// (its geometry), queued it at 129 (END) and answered it at 130 (the read); ME3's command 5 (sub_82AC4760) issues the
+// whole batch and command 6 reads it. So each batch is planned before command 5 (Me3UmbraLatentBefore: keys, retest /
+// CPU skips) and its issues taken after it (Me3UmbraLatentAfter), from me3_occlusion_raster.cpp's hook; GetData finds
+// the test again by its query object (issue record +1 holder -> [holder]; ME3's query objects are pooled, so only an
+// issue made by this batch counts). Same key (Lazarus's key 3: the test box's centre, 8 units; every ME3 test seen so
+// far is an 8-vertex 12-triangle box), same fixed slot table, same confirmation and camera rules, same Contains check.
+//
+// Skipped tests (me3_umbra_retest_frames / _occluded, me3_umbra_cpu 2): command 5 reads its count once
+// (sub_82FF67A0: [impl+0x1B4]) and fetches record i at [impl+0x118C] + ([impl+0x1B8] + i) * 0x15 (sub_82FF6800); each
+// test AddRefs its query, BEGINs it, draws the box, ENDs it and Releases it (kick every 10th). The kept records are
+// copied to the front of the batch and the count lowered for the original, then the bytes and the count are put back
+// before command 6 (which reads the result records [impl+0x1194], one per test, the same holders). A skipped test's
+// query keeps its older issue (possibly another box's), so its read never goes to Answer(): it gets the answer kept here.
+// Not ported: the CPU depth grid's reprojection into the current camera, hole filling, hull, hold and debounce
+// (Lazarus's last grid tuning was me2_occlusion_cpu_oldview = true; it then shipped its rasterizer as the CPU source,
+// which is ME3's me3_occlusion_cpu), the flip / wall / door traces.
+int LatentMode() {
+  static const int mode = [] {
+    const int m = REXCVAR_GET(me3_umbra_latent);
+    if (m && !Enabled()) {
+      REXLOG_INFO("[me3-umbra-latent] me3_umbra_latent {} ignored: me3_occlusion_queries is off", m);
+      return 0;
+    }
+    if (m)
+      REXLOG_INFO("[me3-umbra-latent] mode {} ({}); frames {}, confirm {}, rot {}, move {}, turn {} ({} frames), still "
+                  "{} frames ({} / {}); retest visible every {} frames, occluded every {}; CPU depth grid {} ({})",
+                  m, m == 1 ? "shadow: Umbra still gets 'visible'" : "Umbra answered from earlier frames' GPU counts",
+                  REXCVAR_GET(me3_umbra_latent_frames), REXCVAR_GET(me3_umbra_latent_confirm),
+                  REXCVAR_GET(me3_umbra_latent_rot), REXCVAR_GET(me3_umbra_latent_move),
+                  REXCVAR_GET(me3_umbra_latent_turn), REXCVAR_GET(me3_umbra_latent_turn_frames),
+                  REXCVAR_GET(me3_umbra_latent_still_frames), REXCVAR_GET(me3_umbra_latent_still_rot),
+                  REXCVAR_GET(me3_umbra_latent_still_move), REXCVAR_GET(me3_umbra_retest_frames),
+                  REXCVAR_GET(me3_umbra_retest_occluded), REXCVAR_GET(me3_umbra_cpu),
+                  REXCVAR_GET(me3_umbra_cpu) == 2   ? "answers its decided tests, no box drawn"
+                  : REXCVAR_GET(me3_umbra_cpu) == 1 ? "compared with the GPU counts only"
+                                                     : "off");
+    return m;
+  }();
+  return mode;
+}
+int CpuMode() {
+  static const int mode = LatentMode() ? REXCVAR_GET(me3_umbra_cpu) : 0;
+  return mode;
+}
+// 2026-12-22 (second pass): in the off half of A/B 208 the whole feature is idle (no keys, no collection, no grid, no
+// skips), so 208 measures the net gain. A batch planned in the on half keeps its answers if the half changes before its
+// reads (the plan is latched per command-5 call).
+bool LatentActive() {
+  return LatentMode() && (LatentMode() != 2 || banjo::renut_gpu::Me3UmbraLatentAbOn());
+}
+
+// The main view of each frame (ObserveCamera), for the camera rules.
+struct LatViewAt {
+  uint64_t frame = ~uint64_t(0);
+  uint64_t epoch = 0;
+  Me2OcclusionView v;
+};
+constexpr uint32_t kLatViewHist = 256;
+LatViewAt g_lat_view[kLatViewHist];
+uint64_t g_lat_view_latest = ~uint64_t(0);
+
+void LatentNoteView(const Me2OcclusionView& v, uint64_t frame) {
+  LatViewAt& e = g_lat_view[frame & (kLatViewHist - 1)];
+  e.frame = frame;
+  e.epoch = g_view_history.epoch;
+  e.v = v;
+  g_lat_view_latest = frame;
+}
+const LatViewAt* LatViewEntry(uint64_t f) {
+  const LatViewAt& e = g_lat_view[f & (kLatViewHist - 1)];
+  return e.frame == f ? &e : nullptr;
+}
+const Me2OcclusionView* LatView(uint64_t f) {
+  const LatViewAt* e = LatViewEntry(f);
+  return e ? &e->v : nullptr;
+}
+
+// How far the camera of 'then' is from that of 'now': the largest change of a rotation element and the distance moved;
+// false when either frame's view is not kept.
+bool CameraDelta(uint64_t then, uint64_t now, float& rot, float& move) {
+  const Me2OcclusionView* a = LatView(then);
+  const Me2OcclusionView* b = LatView(now);
+  if (!a || !b) return false;
+  rot = 0.0f;
+  for (int r = 0; r < 3; ++r)
+    for (int c = 0; c < 3; ++c) rot = std::max(rot, std::fabs(a->view[r * 4 + c] - b->view[r * 4 + c]));
+  float pa[3], pb[3];
+  a->Position(pa);
+  b->Position(pb);
+  const float dx = pa[0] - pb[0], dy = pa[1] - pb[1], dz = pa[2] - pb[2];
+  move = std::sqrt(dx * dx + dy * dy + dz * dz);
+  return true;
+}
+bool CameraNear(uint64_t then, uint64_t now, float rot, float move) {
+  float r, m;
+  return CameraDelta(then, now, r, m) && r <= rot && m <= move;
+}
+
+// Whether the box was wholly inside the view of frame 'f' (row vectors: clip = (p, 1) x View x Projection): its GPU
+// count then covered all of it, so turning the camera cannot reveal a part the test did not see.
+bool BoxOnScreenAt(const Me2OcclusionBounds& b, uint64_t f) {
+  if (!b.Valid()) return false;
+  const Me2OcclusionView* v = LatView(f);
+  if (!v) return false;
+  for (unsigned corner = 0; corner < 8; ++corner) {
+    const float p[3] = {(corner & 1) ? b.hi[0] : b.lo[0], (corner & 2) ? b.hi[1] : b.lo[1],
+                        (corner & 4) ? b.hi[2] : b.lo[2]};
+    float e[4], c[4];
+    for (int j = 0; j < 4; ++j)
+      e[j] = p[0] * v->view[0 * 4 + j] + p[1] * v->view[1 * 4 + j] + p[2] * v->view[2 * 4 + j] + v->view[3 * 4 + j];
+    for (int j = 0; j < 4; ++j)
+      c[j] = e[0] * v->projection[0 * 4 + j] + e[1] * v->projection[1 * 4 + j] + e[2] * v->projection[2 * 4 + j] +
+             e[3] * v->projection[3 * 4 + j];
+    if (!(c[3] > 0.0f) || std::fabs(c[0]) > c[3] || std::fabs(c[1]) > c[3]) return false;
+  }
+  return true;
+}
+// Whether the box left the screen at some frame after 'then' and before 'now' (8 frames sampled; a frame not kept counts
+// as not known: false).
+bool BoxLeftScreenSince(const Me2OcclusionBounds& b, uint64_t then, uint64_t now) {
+  if (now <= then + 1) return false;
+  for (uint64_t k = 1; k <= 8; ++k) {
+    const uint64_t f = then + (now - then) * k / 9;
+    if (f <= then || f >= now || !LatView(f)) continue;
+    if (!BoxOnScreenAt(b, f)) return true;
+  }
+  return false;
+}
+
+// Lazarus's key 3: the box's centre quantized to 8 units (a symmetric conservative expansion keeps it). A lookup hint
+// only: a zero count is reused only for a box its counted box contains (Me2OcclusionBounds::Contains).
+uint64_t CentreKey(const Me2OcclusionBounds& bounds) {
+  if (!bounds.Valid()) return 0;
+  uint64_t key = uint64_t(3) << 62;
+  for (uint32_t c = 0; c < 3; ++c) {
+    const double cell = std::floor((double(bounds.lo[c]) + bounds.hi[c]) / 16.0 + 0.5);
+    if (cell < -524288.0 || cell > 524287.0) return 0;  // no wrapping distant volumes onto one centre
+    key ^= uint64_t(int64_t(cell) & 0xFFFFF) << (20 * c);
+  }
+  return key;
+}
+
+struct LatentResult {
+  uint32_t pixels = 0;      // the answer: the count that last changed it or agreed with it
+  uint64_t frame = 0;       // the frame of the newest issue counted
+  uint32_t against = 0;     // independent fresh zero-count frames before starting occlusion
+  uint64_t zero_frame = 0;  // the last frame counted toward that confirmation
+  bool any = false;
+  Me2OcclusionBounds bounds;  // the volume of the accepted count
+  uint64_t epoch = 0;
+  uint64_t issued = 0;  // the frame of the key's last test actually drawn (me3_umbra_retest_*)
+};
+// Lazarus (2026-10-28): a fixed table, no growth and no clear: a key probes kLatentProbe slots and a new key takes an empty
+// one or the one used longest ago.
+struct LatentSlot {
+  uint64_t key = 0;
+  uint64_t seen = 0;  // the frame of the key's last test
+  LatentResult res;
+  uint64_t skip_occluded = 0;  // the audit: the frame a skipped test of the key was last answered occluded
+};
+constexpr uint32_t kLatentBits = 15, kLatentProbe = 8;
+LatentSlot g_lat_slots[1u << kLatentBits];
+alignas(64) uint64_t g_lat_keys[1u << kLatentBits];  // each slot's key: a probe reads one line, not eight slots
+uint32_t g_lat_used = 0;
+
+uint32_t LatentHome(uint64_t key) { return uint32_t((key * 0x9E3779B97F4A7C15ull) >> (64 - kLatentBits)); }
+uint64_t LatentLastUse(const LatentSlot& s) { return std::max(s.seen, s.res.frame); }
+LatentSlot* LatentFind(uint64_t key) {
+  const uint32_t home = LatentHome(key);
+  for (uint32_t i = 0; i < kLatentProbe; ++i) {
+    const uint32_t at = (home + i) & ((1u << kLatentBits) - 1);
+    if (g_lat_keys[at] == key) return &g_lat_slots[at];
+  }
+  return nullptr;
+}
+LatentSlot& LatentClaim(uint64_t key) {
+  const uint32_t home = LatentHome(key);
+  if (LatentSlot* s = LatentFind(key)) return *s;
+  LatentSlot* victim = nullptr;
+  for (uint32_t i = 0; i < kLatentProbe; ++i) {
+    LatentSlot& s = g_lat_slots[(home + i) & ((1u << kLatentBits) - 1)];
+    if (!victim || (victim->key && (!s.key || LatentLastUse(s) < LatentLastUse(*victim)))) victim = &s;
+  }
+  if (!victim->key) ++g_lat_used;
+  *victim = LatentSlot{};
+  victim->key = key;
+  g_lat_keys[victim - g_lat_slots] = key;
+  return *victim;
+}
+
+// me3_umbra_shapes 3: the boxes of a group test (8 vertices each), in a ring; a group's own zero count is a zero of each.
+struct ShapeMember {
+  uint64_t key = 0;
+  Me2OcclusionBounds bounds;
+};
+struct ShapeMembers {
+  uint32_t first = 0, count = 0;
+};
+constexpr uint32_t kMemberRing = 1u << 15;  // ~10 boxes x ~11 groups x 8 frames are ~900
+ShapeMember g_shape_members[kMemberRing];
+uint32_t g_shape_member_next = 0;
+struct LatentIssue {
+  uint64_t seq, key, frame, epoch;  // epoch: the camera's at the issue
+  Me2OcclusionBounds bounds;
+  uint8_t cpu;  // the CPU depth grid's answer to the same test (me3_umbra_cpu; 7 occluded, 8 visible, else none)
+  ShapeMembers members{};
+};
+std::deque<LatentIssue> g_lat_pending;
+// Why a test was not drawn (command 5 skipped it).
+enum LatSkip : uint8_t { kSkipNone, kSkipVisible, kSkipOccluded, kSkipCpu };
+// The issue each query object got in this frame's batches (GetData finds the key by the query).
+struct LatQuery {
+  uint64_t batch = 0, frame = 0, seq = 0, key = 0;
+  Me2OcclusionBounds bounds;
+  uint8_t skip = kSkipNone;
+  uint8_t cpu = 0;  // a skipped test's CPU answer (kSkipCpu: 7 occluded)
+  uint64_t plan = 0;      // the batch that last planned this query (a second test of it in one batch: both 'visible')
+  uint32_t plan_idx = 0;  // ... its plan index
+  ShapeMembers members{};
+};
+std::unordered_map<uint32_t, LatQuery> g_lat_queries;
+uint64_t g_lat_batch = 0;
+// The audit: what a read answered for an issue (1 visible, 2 occluded), checked when that issue's own count arrives.
+constexpr uint32_t kLatPred = 1u << 14;
+struct LatPred {
+  uint64_t seq = 0;
+  uint8_t answer = 0;
+};
+LatPred g_lat_pred[kLatPred];
+
+std::atomic<uint64_t> st_lat_tests{0}, st_lat_keyed{0}, st_lat_nokey{0}, st_lat_subview{0}, st_lat_noissue{0},
+    st_lat_ambiguous{0}, st_lat_repeat{0}, st_lat_collected{0}, st_lat_held{0}, st_lat_dropped{0}, st_lat_reads{0},
+    st_lat_unmatched{0}, st_lat_none{0}, st_lat_old{0}, st_lat_moved{0}, st_lat_bounds{0}, st_lat_turn_kept{0},
+    st_lat_turn_old{0}, st_lat_still{0}, st_lat_visible{0}, st_lat_hidden{0}, st_lat_given{0}, st_lat_ab_off{0},
+    st_lat_real{0};
+std::atomic<uint64_t> st_lat_age[5], st_lat_audit[2][2];  // [answered occluded][GPU count nonzero]
+// Why a collected count was not taken (ApplyLatentCount), and how many frames after its issue counts arrive.
+enum LatTake { kTaken, kTakeEpoch, kTakeOrder, kTakeStale, kTakeConfirm, kTakeKinds };
+std::atomic<uint64_t> st_lat_take[kTakeKinds], st_lat_lag[5];
+uint64_t g_lat_epoch_reported = 0;
+// me3_umbra_shapes (ME3 2026-12-22): a test that is no plain box. Its key is a hash of its vertices and indices (top bits 01,
+// CentreKey has 11), so an answer is only used for the very same shape; the bounds serve the camera rules.
+constexpr uint32_t kShapeMaxVerts = 128, kShapeMaxTris = 192;
+enum ShapeKind { kShapeFlat, kShapeTurned, kShapeOther, kShapeFar, kShapeBad, kShapeKinds };
+std::atomic<uint64_t> st_shape_kind[kShapeKinds]{}, st_shape_repeat{0}, st_shape_answer[2]{}, st_shape_audit[2][2][2]{};  // [group][answered hidden][count nonzero]
+struct ShapeSize {
+  uint32_t verts = 0, tris = 0;
+  uint64_t count = 0;
+};
+ShapeSize g_shape_sizes[8];  // UE3's render thread
+
+// Mode 1: the shapes of three frames in a row, twice, with their GPU counts ('[me3-shape]').
+uint64_t g_shape_sample[2] = {};  // the first frame of each
+bool ShapeSampled(uint64_t frame) {
+  for (const uint64_t f : g_shape_sample)
+    if (f && frame >= f && frame < f + 3) return true;
+  return false;
+}
+
+// Mode 1: how many frames after its last test the very same shape is tested again, and the GPU counts, by size
+// (8 / 9-79 / 80+ vertices). UE3's render thread.
+struct ShapeSeen {
+  uint64_t frame = 0;
+  uint32_t cls = 0;
+};
+std::unordered_map<uint64_t, ShapeSeen> g_shape_seen;
+uint64_t g_shape_gap[3][6] = {}, g_shape_count[3][2] = {};
+void ShapeSeenNow(uint64_t key, uint32_t nverts, uint64_t frame) {
+  if (g_shape_seen.size() > 400000) g_shape_seen.clear();
+  const uint32_t cls = nverts == 8 ? 0 : nverts < 80 ? 1 : 2;
+  ShapeSeen& s = g_shape_seen[key];
+  const uint64_t gap = frame - s.frame;
+  ++g_shape_gap[cls][!s.frame ? 0 : gap <= 1 ? 1 : gap <= 10 ? 2 : gap <= 60 ? 3 : gap <= 300 ? 4 : 5];
+  s = {frame, cls};
+}
+
+inline bool IsShapeKey(uint64_t key) { return (key >> 62) == 1; }
+inline bool IsGroupKey(uint64_t key) { return (key >> 61) & 1; }  // several boxes in one test
+bool ShapeCheck() {
+  static const bool on = REXCVAR_GET(me3_umbra_shapes_check);
+  return on;
+}
+// Tests and game draws a frame, A/B target 226 off / on; the 30 frames after a switch are left out.
+struct ShapeHalf {
+  uint64_t frames = 0, draws = 0, tests = 0;
+} g_shape_half[2];
+void ShapeHalfFrame(uint32_t tests) {
+  static uint64_t last_frame = 0, last_draws = 0, since = 0, pending = 0;
+  static bool last_on = false;
+  const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
+  const bool on = banjo::renut_gpu::Me3AbTargetOn(226);
+  if (frame != last_frame) {
+    const uint64_t draws = g_me2_draws_total.load(std::memory_order_relaxed);
+    if (on != last_on) since = frame;
+    else if (frame == last_frame + 1 && frame > since + 30) {
+      ++g_shape_half[on].frames;
+      g_shape_half[on].draws += draws - last_draws;
+      g_shape_half[on].tests += pending;
+    }
+    last_on = on;
+    last_frame = frame;
+    last_draws = draws;
+    pending = 0;
+  }
+  pending += tests;
+}
+int32_t ShapeMode() {
+  static const int32_t mode = REXCVAR_GET(me3_umbra_shapes);
+  return mode;
+}
+
+// The key of one box from its 8 corners (the indices are the same for each), and the box around it.
+uint64_t BoxShapeKey(const uint8_t* base, uint32_t verts, Me2OcclusionBounds& bounds) {
+  uint64_t h = 0x9E3779B97F4A7C15ull;
+  for (uint32_t c = 0; c < 3; ++c) {
+    bounds.lo[c] = std::numeric_limits<float>::infinity();
+    bounds.hi[c] = -std::numeric_limits<float>::infinity();
+  }
+  for (uint32_t i = 0; i < 24; ++i) {
+    const float v = LoadF(base, verts + 4 * i);
+    if (!std::isfinite(v) || std::fabs(v) > 4.0e6f) return 0;
+    bounds.lo[i % 3] = std::min(bounds.lo[i % 3], v);
+    bounds.hi[i % 3] = std::max(bounds.hi[i % 3], v);
+    uint32_t w;
+    std::memcpy(&w, base + verts + 4 * i, 4);
+    h = (h ^ w) * 0xFF51AFD7ED558CCDull;
+    h ^= h >> 32;
+  }
+  for (uint32_t c = 0; c < 3; ++c)
+    if (bounds.lo[c] == bounds.hi[c]) {
+      bounds.lo[c] -= 1.0f;
+      bounds.hi[c] += 1.0f;
+    }
+  // Umbra moves the corners a little with the camera, so in motion the exact corners never return (measured 2026-12-22):
+  // mode 3 knows a box by its centre, as CentreKey does; NearlyContains then compares the sizes.
+  if (ShapeMode() == 3) {
+    const uint64_t centre = CentreKey(bounds);
+    return centre ? (centre & ((uint64_t(1) << 60) - 1)) | (uint64_t(1) << 62) : 0;
+  }
+  return (h >> 3) | (uint64_t(1) << 62);
+}
+
+// Whether 'now' is the counted box, give or take 1 % of its size and one unit a side (and not a much smaller one, which
+// would be another object of the same centre).
+bool NearlyContains(const Me2OcclusionBounds& counted, const Me2OcclusionBounds& now) {
+  if (!counted.Valid() || !now.Valid()) return false;
+  for (int c = 0; c < 3; ++c) {
+    const float size = counted.hi[c] - counted.lo[c], slack = 1.0f + 0.01f * size;
+    if (now.lo[c] < counted.lo[c] - slack || now.hi[c] > counted.hi[c] + slack) return false;
+    if (now.hi[c] - now.lo[c] < 0.8f * size - 2.0f) return false;
+  }
+  return true;
+}
+// me3_umbra_shapes_check: how far a side of the box moved since the key's counted box, as a share of its size:
+// 0 / <0.1 % / <1 % / <5 % / more.
+std::atomic<uint64_t> st_shape_shift[5]{};
+void ShapeShift(const Me2OcclusionBounds& counted, const Me2OcclusionBounds& now) {
+  float most = 0.0f;
+  for (int c = 0; c < 3; ++c) {
+    const float size = std::max(1.0f, counted.hi[c] - counted.lo[c]);
+    most = std::max(most, std::max(std::fabs(now.lo[c] - counted.lo[c]), std::fabs(now.hi[c] - counted.hi[c])) / size);
+  }
+  st_shape_shift[most == 0.0f ? 0 : most < 0.001f ? 1 : most < 0.01f ? 2 : most < 0.05f ? 3 : 4].fetch_add(1, std::memory_order_relaxed);
+}
+
+uint64_t ShapeKey(const uint8_t* base, uint32_t verts, uint32_t nverts, uint32_t indices, uint32_t ntris,
+                  Me2OcclusionBounds& bounds) {
+  for (ShapeSize& z : g_shape_sizes) {
+    if (z.count && (z.verts != nverts || z.tris != ntris)) continue;
+    z.verts = nverts;
+    z.tris = ntris;
+    ++z.count;
+    break;
+  }
+  const auto bad = [](ShapeKind kind) {
+    st_shape_kind[kind].fetch_add(1, std::memory_order_relaxed);
+    return uint64_t(0);
+  };
+  const auto ok = [](uint32_t va, uint32_t len) { return va >= 0x10000u && uint64_t(va) + len <= 0xFFFF0000ull; };
+  if (nverts < 3 || nverts > kShapeMaxVerts || !ntris || ntris > kShapeMaxTris || !ok(verts, nverts * 12) ||
+      !ok(indices, ntris * 12))
+    return bad(kShapeBad);
+  Me2OcclusionBounds b;
+  for (uint32_t c = 0; c < 3; ++c) {
+    b.lo[c] = std::numeric_limits<float>::infinity();
+    b.hi[c] = -std::numeric_limits<float>::infinity();
+  }
+  for (uint32_t k = 0; k < nverts; ++k)
+    for (uint32_t c = 0; c < 3; ++c) {
+      const float v = LoadF(base, verts + 12 * k + 4 * c);
+      if (!std::isfinite(v)) return bad(kShapeBad);
+      b.lo[c] = std::min(b.lo[c], v);
+      b.hi[c] = std::max(b.hi[c], v);
+    }
+  bool flat = false;
+  for (uint32_t c = 0; c < 3; ++c) {
+    if (std::max(std::fabs(b.lo[c]), std::fabs(b.hi[c])) > 4.0e6f) return bad(kShapeFar);
+    if (b.lo[c] == b.hi[c]) {
+      flat = true;
+      b.lo[c] -= 1.0f;
+      b.hi[c] += 1.0f;
+    }
+  }
+  st_shape_kind[flat ? kShapeFlat : nverts == 8 && ntris == 12 ? kShapeTurned : kShapeOther].fetch_add(
+      1, std::memory_order_relaxed);
+  uint64_t h = (uint64_t(nverts) << 32 | ntris) * 0x9E3779B97F4A7C15ull;
+  const auto mix = [&](uint32_t va, uint32_t words) {  // two words a step ('words' is even or one is left)
+    uint32_t i = 0;
+    for (; i + 2 <= words; i += 2) {
+      uint64_t w;
+      std::memcpy(&w, base + va + 4 * i, 8);
+      h = (h ^ w) * 0xFF51AFD7ED558CCDull;
+      h ^= h >> 32;
+    }
+    if (i < words) {
+      uint32_t w;
+      std::memcpy(&w, base + va + 4 * i, 4);
+      h = (h ^ w) * 0xFF51AFD7ED558CCDull;
+      h ^= h >> 32;
+    }
+  };
+  if (ShapeMode() == 1) {
+    const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
+    if (st_shape_kind[kShapeTurned].load(std::memory_order_relaxed) > 2000) {
+      if (!g_shape_sample[0]) g_shape_sample[0] = frame + 1;
+      else if (!g_shape_sample[1] && frame > g_shape_sample[0] + 300) g_shape_sample[1] = frame + 1;
+    }
+    if (ShapeSampled(frame)) {
+      std::string s;
+      for (uint32_t k = 0; k < std::min(nverts, 8u); ++k)
+        s += fmt::format(" ({:.3f} {:.3f} {:.3f})", LoadF(base, verts + 12 * k), LoadF(base, verts + 12 * k + 4), LoadF(base, verts + 12 * k + 8));
+      REXLOG_INFO("[me3-shape] frame {} {}v/{}t:{}", frame, nverts, ntris, s);
+    }
+  }
+  bounds = b;
+  uint64_t key;
+  if (nverts == 8) {
+    key = BoxShapeKey(base, verts, bounds);
+  } else {
+    mix(verts, nverts * 3);
+    mix(indices, ntris * 3);
+    key = (h >> 3) | (uint64_t(1) << 61) | (uint64_t(1) << 62);
+  }
+  if (!key) return 0;
+  if (ShapeCheck()) ShapeSeenNow(key, nverts, g_sa2_game_frames.load(std::memory_order_relaxed));
+  return key;
+}
+
+std::atomic<uint64_t> st_member_groups{0}, st_member_hidden{0}, st_member_unknown{0}, st_member_visible{0};
+// The boxes of a group test, each with the key it has when tested alone; none when the test is not whole boxes.
+ShapeMembers GroupMembers(const uint8_t* base, uint32_t verts, uint32_t nverts, uint32_t indices, uint32_t ntris) {
+  if (nverts % 8 || ntris != nverts / 8 * 12) return {};
+  const uint32_t n = nverts / 8;
+  for (uint32_t t = 0; t < ntris * 3; ++t)  // each box's 36 indices name its own 8 vertices only
+    if (LoadBE(base, indices + 4 * t) / 8 != t / 36) return {};
+  if (g_shape_member_next + n > kMemberRing) g_shape_member_next = 0;
+  const ShapeMembers out{g_shape_member_next, n};
+  for (uint32_t b = 0; b < n; ++b) {
+    ShapeMember& m = g_shape_members[out.first + b];
+    m = {};
+    float v[8][3];
+    for (uint32_t k = 0; k < 8; ++k)
+      for (uint32_t c = 0; c < 3; ++c) v[k][c] = LoadF(base, verts + 96 * b + 12 * k + 4 * c);
+    m.bounds = Me2OcclusionBounds::FromCorners(v);
+    m.key = CentreKey(m.bounds);
+    if (!m.key) m.key = BoxShapeKey(base, verts + 96 * b, m.bounds);
+    if (!m.key) return {};
+  }
+  g_shape_member_next += n;
+  return out;
+}
+
+void ShapeReport(int64_t seconds) {
+  if (!ShapeMode()) return;
+  const auto x = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
+  std::string sizes;
+  static const char* const kClass[3] = {"8", "9-79", "80+"};
+  for (uint32_t c = 0; ShapeCheck() && c < 3; ++c) {
+    uint64_t* const g = g_shape_gap[c];
+    REXLOG_INFO("[me3-shape-gaps] {} vertices: new {}, tested again after 1 / 2-10 / 11-60 / 61-300 / 301+ frames: {} / {} / {} / {} / "
+                "{}; GPU count zero {} / nonzero {}; shapes known {}",
+                kClass[c], g[0], g[1], g[2], g[3], g[4], g[5], g_shape_count[c][0], g_shape_count[c][1], g_shape_seen.size());
+    std::fill(g, g + 6, 0);
+    g_shape_count[c][0] = g_shape_count[c][1] = 0;
+  }
+  for (ShapeSize& z : g_shape_sizes) {
+    if (z.count) sizes += fmt::format(" {}v/{}t {}", z.verts, z.tris, z.count);
+    z = {};
+  }
+  if (ShapeCheck()) {
+    const auto avg = [](uint64_t a, uint64_t n) { return n ? double(a) / double(n) : 0.0; };
+    const ShapeHalf &a = g_shape_half[1], &b = g_shape_half[0];
+    REXLOG_INFO("[me3-shape-half] on: {} frames, {:.1f} tests, {:.1f} draws a frame; off: {} frames, {:.1f} tests, {:.1f} draws a frame",
+                a.frames, avg(a.tests, a.frames), avg(a.draws, a.frames), b.frames, avg(b.tests, b.frames),
+                avg(b.draws, b.frames));
+    g_shape_half[0] = g_shape_half[1] = {};
+    REXLOG_INFO("[me3-shape-shift] a turned box against its counted one: same {} / <0.1 % {} / <1 % {} / <5 % {} / more {}",
+                x(st_shape_shift[0]), x(st_shape_shift[1]), x(st_shape_shift[2]), x(st_shape_shift[3]), x(st_shape_shift[4]));
+    REXLOG_INFO("[me3-shape-groups] groups without a 'hidden' of their own {}: hidden by their boxes {} / a box not known hidden {} / "
+                "last counted visible {}",
+                x(st_member_groups), x(st_member_hidden), x(st_member_unknown), x(st_member_visible));
+  }
+  REXLOG_INFO("[me3-umbra-shapes] {} s, mode {}: tests that are no plain box: flat {} / turned or uneven {} / other vertex counts {} "
+              "/ too far {} / unreadable {}; same shape the frame before {}; answers: hidden {} / visible {}; audit against the "
+              "GPU count (hidden->zero / hidden->NONZERO / visible->zero / visible->nonzero): single {} / {} / {} / {}, groups {} / "
+              "{} / {} / {}; sizes:{}",
+              seconds, ShapeMode(), x(st_shape_kind[kShapeFlat]), x(st_shape_kind[kShapeTurned]),
+              x(st_shape_kind[kShapeOther]), x(st_shape_kind[kShapeFar]), x(st_shape_kind[kShapeBad]), x(st_shape_repeat),
+              x(st_shape_answer[1]), x(st_shape_answer[0]), x(st_shape_audit[0][1][0]), x(st_shape_audit[0][1][1]),
+              x(st_shape_audit[0][0][0]), x(st_shape_audit[0][0][1]), x(st_shape_audit[1][1][0]), x(st_shape_audit[1][1][1]),
+              x(st_shape_audit[1][0][0]), x(st_shape_audit[1][0][1]), sizes);
+}
+
+// me3_umbra_retest_* / me3_umbra_cpu 2: the skips. Batches compacted / wholly skipped, tests drawn of them; skipped
+// tests by kind; occluded nodes re-tested (their box not the counted one); skipped reads answered occluded / visible;
+// the skip audit: a key answered occluded by a skipped test, then its next real count zero / NONZERO.
+std::atomic<uint64_t> st_skip_batches{0}, st_skip_empty{0}, st_skip_drawn{0}, st_skip_kind[4], st_skip_occ_tested{0},
+    st_skip_occ_moved{0}, st_skip_read_occ{0}, st_skip_read_vis{0}, st_skip_unmatched{0}, st_skip_audit[2];
+// 2026-12-22 (second pass): how often Umbra re-tests a key it was last told is OCCLUDED (frames since its previous test:
+// 0-1 / 2-4 / 5-10 / 11-30 / 31-110 / 111+; Lazarus saw 10-110 and then needed still_frames), and occluded counts
+// dropped as too old (the read answered visible). Live half only.
+std::atomic<uint64_t> st_lat_gap[6], st_lat_old_occ{0};
+
+// Lazarus (2026-10-29, the Citadel wall): a zero count is weaker evidence than a visible one. Hiding starts only after
+// independent fresh zero counts; a positive count always wins at once; a count from another camera epoch is dropped.
+LatTake ApplyLatentCount(LatentResult& res, const LatentIssue& issue, uint32_t count, uint64_t now, uint32_t confirm,
+                         uint64_t max_age) {
+  if (issue.epoch != g_view_history.epoch) return kTakeEpoch;
+  if (res.epoch != issue.epoch) {
+    const uint64_t issued = res.issued;
+    res = LatentResult{};
+    res.epoch = issue.epoch;
+    res.issued = issued;
+  }
+  if (issue.frame > now || issue.frame < res.frame || (res.against && issue.frame < res.zero_frame)) return kTakeOrder;
+  const bool confirmed_hidden = res.any && res.pixels == 0 && res.frame <= now && now - res.frame <= max_age;
+  if (count == 0 && !confirmed_hidden) {
+    constexpr uint64_t kFreshFrames = 2;
+    if (now - issue.frame > kFreshFrames) {
+      res.against = 0;
+      return kTakeStale;
+    }
+    if (!res.against || issue.frame != res.zero_frame) ++res.against;
+    res.zero_frame = issue.frame;
+    if (res.against < std::max<uint32_t>(2, confirm)) return kTakeConfirm;
+  }
+  res.frame = issue.frame;
+  res.pixels = count;
+  res.bounds = issue.bounds;
+  res.against = 0;
+  res.any = true;
+  return kTaken;
+}
+
+// ---- me3_umbra_cpu: the CPU depth grid (Lazarus's me2_occlusion_umbra_cpu, source 0, with me2_occlusion_cpu_oldview) ---
+// The GPU reduces the frame's first full-size (1280x720 guest) depth resolve to a 128x72 grid of nearest / farthest
+// depths (renut draw.cpp OcclusionDepthCaptureLocked, with the view-projection noted here at InitViews); the newest
+// finished grid (2-3 frames old) answers a test box projected with the GRID's own camera: occluded when every cell under
+// it holds an occluder nearer than the box's nearest point, visible when one does not, undecided when the box is not
+// wholly on that frame's screen or crosses its near plane (then the box is drawn and the latent answer decides). ME3
+// adds: the grid is used only while the camera is within me3_umbra_cpu_rot / _move of the grid's and in its epoch.
+struct CpuGrid {
+  std::shared_ptr<const renut::gpu::OcclusionDepthGrid> grid;
+  uint32_t tw = 0, th = 0;
+  std::vector<float> tile_max;  // per 8x8 cells the farthest occluder depth, 1e30 where a cell has none
+  uint64_t usable_frame = ~uint64_t(0);  // the frame the grid may answer in
+  float vp_diff = -1.0f;                 // view+0x230 against View x Projection (largest element difference), once
+} g_cpu;
+std::atomic<uint64_t> st_cpu_tests{0}, st_cpu_occ{0}, st_cpu_vis{0}, st_cpu_near{0}, st_cpu_offscreen{0},
+    st_cpu_nogrid{0}, st_cpu_frames{0}, st_cpu_unusable[4], st_cpu_age{0}, st_cpu_grids{0}, st_cpu_cmp[2][2],
+    st_cpu_answered[2], st_cpu_test_ns{0};
+// The grid's added value: a test the grid found occluded whose read latent answered VISIBLE, by its own GPU count (zero:
+// the grid would have hidden it rightly / nonzero: wrongly); grid 'occluded' overruled by a newer positive count.
+std::atomic<uint64_t> st_cpu_extra[2], st_cpu_overruled{0};
+
+void Mul4(const float* a, const float* b, float* out) {  // out = a * b (row vectors)
+  for (int r = 0; r < 4; ++r)
+    for (int c = 0; c < 4; ++c)
+      out[r * 4 + c] = a[r * 4 + 0] * b[0 * 4 + c] + a[r * 4 + 1] * b[1 * 4 + c] + a[r * 4 + 2] * b[2 * 4 + c] +
+                       a[r * 4 + 3] * b[3 * 4 + c];
+}
+float OccluderMaxZ() {
+  static const float z = std::min(0.9989f, 0.999f - 9.99f / float(std::max(20.0, REXCVAR_GET(me3_umbra_cpu_occluder_max))));
+  return z;
+}
+float GridZ(const float* cell) {  // the cell's farthest point as normalized depth
+  static const bool reversed = REXCVAR_GET(me3_umbra_cpu_reversed);
+  return reversed ? 1.0f - cell[0] : cell[1];
+}
+
+// InitViews (ObserveCamera, the main view, once a frame): this frame's view-projection to Renut's render thread (the
+// frame's depth resolve is reduced with it) and whether the newest finished grid may answer this frame's tests.
+void CpuNoteView(const uint8_t* base, uint32_t view, uint64_t frame, const Me2OcclusionView& current) {
+  if (!CpuMode() || !LatentActive()) return;
+  if (!renut::gpu::g_occlusion_depth_on) {
+    const int32_t g = REXCVAR_GET(me3_umbra_cpu_grid);
+    renut::gpu::g_occlusion_grid_w = g == 2 ? 256 : g == 0 ? 64 : 128;
+    renut::gpu::g_occlusion_grid_h = g == 2 ? 144 : g == 0 ? 36 : 72;
+    renut::gpu::g_occlusion_capture_resolve = uint32_t(REXCVAR_GET(me3_umbra_cpu_capture));
+    renut::gpu::g_occlusion_depth_on = true;
+  }
+  std::array<float, 16> vp;
+  for (int i = 0; i < 16; ++i) vp[i] = LoadF(base, view + 0x230 + 4 * i);  // FSceneView ViewProjection (82AC4760)
+  if (g_cpu.vp_diff < 0.0f) {
+    float m[16];
+    Mul4(current.view, current.projection, m);
+    float d = 0.0f;
+    for (int i = 0; i < 16; ++i) d = std::max(d, std::fabs(m[i] - vp[i]) / std::max(1.0f, std::fabs(vp[i])));
+    g_cpu.vp_diff = d;
+    REXLOG_INFO("[me3-umbra-cpu] view +0x230 against View x Projection: largest relative difference {:.6g} (0 = the "
+                "camera rules and the grid see the same camera)", d);
+  }
+  for (float f : vp)
+    if (!std::isfinite(f)) return;
+  renut::gpu::render_thread::Queue([vp, frame] { renut::gpu::OcclusionDepthViewLocked(vp.data(), frame); });
+  st_cpu_frames.fetch_add(1, std::memory_order_relaxed);
+  static const uint64_t max_age = uint64_t(REXCVAR_GET(me3_umbra_cpu_max_age));
+  static const float rot = float(REXCVAR_GET(me3_umbra_cpu_rot));
+  static const float move = float(REXCVAR_GET(me3_umbra_cpu_move));
+  auto grid = renut::gpu::OcclusionDepthLatest();
+  const LatViewAt* then = grid ? LatViewEntry(grid->frame) : nullptr;
+  int why = -1;
+  if (!grid || grid->cells.empty() || frame < grid->frame || frame - grid->frame > max_age)
+    why = 0;  // none / too old
+  else if (!then || then->epoch != g_view_history.epoch)
+    why = 1;  // another camera epoch (a cut since)
+  else if (!CameraNear(grid->frame, frame, rot, move))
+    why = 2;  // the camera moved / turned since
+  if (why >= 0) {
+    st_cpu_unusable[why].fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  if (g_cpu.grid != grid) {
+    const uint32_t w = grid->width, h = grid->height;
+    g_cpu.tw = (w + 7) / 8;
+    g_cpu.th = (h + 7) / 8;
+    g_cpu.tile_max.assign(size_t(g_cpu.tw) * g_cpu.th, -1.0f);
+    const float zmax = OccluderMaxZ();
+    for (uint32_t y = 0; y < h; ++y)
+      for (uint32_t x = 0; x < w; ++x) {
+        const float z = GridZ(&grid->cells[(size_t(y) * w + x) * 2]);
+        float& t = g_cpu.tile_max[size_t(y / 8) * g_cpu.tw + x / 8];
+        t = std::max(t, (z > 0.0f && z < zmax) ? z : 1e30f);
+      }
+    g_cpu.grid = grid;
+    st_cpu_grids.fetch_add(1, std::memory_order_relaxed);
+  }
+  st_cpu_age.fetch_add(frame - grid->frame, std::memory_order_relaxed);
+  g_cpu.usable_frame = frame;
+}
+
+// Lazarus's CpuTestOldView: the test box's vertices projected with the grid's camera. 7 occluded, 8 visible; undecided:
+// 0 no usable grid, 3 the near plane, 4 not wholly on that frame's screen.
+uint8_t CpuTest(const uint8_t* base, uint32_t verts, uint32_t nverts, uint64_t frame) {
+  if (g_cpu.usable_frame != frame || !g_cpu.grid) {
+    st_cpu_nogrid.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  st_cpu_tests.fetch_add(1, std::memory_order_relaxed);
+  const auto start = std::chrono::steady_clock::now();
+  static const float bias = float(REXCVAR_GET(me3_umbra_cpu_bias));
+  const auto& grid = g_cpu.grid;
+  const float* m = grid->view_projection;
+  const uint32_t w = grid->width, h = grid->height;
+  float min_x = 1e30f, min_y = 1e30f, max_x = -1e30f, max_y = -1e30f, min_z = 1e30f;
+  uint8_t answer = 7;
+  for (uint32_t v = 0; v < nverts && answer == 7; ++v) {
+    const float p[3] = {LoadF(base, verts + 12 * v), LoadF(base, verts + 12 * v + 4), LoadF(base, verts + 12 * v + 8)};
+    const float qx = p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12];
+    const float qy = p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13];
+    const float qz = p[0] * m[2] + p[1] * m[6] + p[2] * m[10] + m[14];
+    const float qw = p[0] * m[3] + p[1] * m[7] + p[2] * m[11] + m[15];
+    if (!(qw > 1.0f)) {
+      answer = 3;
+      break;
+    }
+    const float iw = 1.0f / qw;
+    const float gx = (qx * iw + 1.0f) * 0.5f * float(w), gy = (1.0f - qy * iw) * 0.5f * float(h);
+    min_x = std::min(min_x, gx);
+    max_x = std::max(max_x, gx);
+    min_y = std::min(min_y, gy);
+    max_y = std::max(max_y, gy);
+    min_z = std::min(min_z, qz * iw);
+  }
+  if (answer == 7 && !(min_x >= 0.0f && min_y >= 0.0f && max_x < float(w) && max_y < float(h))) answer = 4;
+  if (answer == 7) {
+    const int x0 = int(min_x), x1 = int(max_x), y0 = int(min_y), y1 = int(max_y);
+    bool all = true;  // every tile nearer than the box: the cell loop would answer occluded too
+    for (int ty = y0 / 8; all && ty <= y1 / 8; ++ty)
+      for (int tx = x0 / 8; tx <= x1 / 8; ++tx)
+        if (!(g_cpu.tile_max[size_t(ty) * g_cpu.tw + tx] < min_z - bias)) {
+          all = false;
+          break;
+        }
+    if (!all) {
+      const float zmax = OccluderMaxZ();
+      for (int y = y0; y <= y1 && answer == 7; ++y)
+        for (int x = x0; x <= x1; ++x) {
+          const float z = GridZ(&grid->cells[(size_t(y) * w + x) * 2]);
+          if (!(z > 0.0f && z < zmax) || z >= min_z - bias) {
+            answer = 8;
+            break;
+          }
+        }
+    }
+  }
+  switch (answer) {
+    case 3: st_cpu_near.fetch_add(1, std::memory_order_relaxed); break;
+    case 4: st_cpu_offscreen.fetch_add(1, std::memory_order_relaxed); break;
+    case 7: st_cpu_occ.fetch_add(1, std::memory_order_relaxed); break;
+    default: st_cpu_vis.fetch_add(1, std::memory_order_relaxed); break;
+  }
+  st_cpu_test_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - start).count()),
+                           std::memory_order_relaxed);
+  return answer;
+}
+bool CpuDecided(uint8_t a) { return a == 7 || a == 8; }
+
+// The GPU counts of earlier issues that are ready now (in issue order; never waits).
+void LatentCollect(uint64_t frame) {
+  static const uint64_t max_age = uint64_t(REXCVAR_GET(me3_umbra_latent_frames));
+  static const uint32_t confirm = uint32_t(REXCVAR_GET(me3_umbra_latent_confirm));
+  while (!g_lat_pending.empty()) {
+    const LatentIssue& i = g_lat_pending.front();
+    const Record& r = g_records[i.seq & (kRecords - 1)];
+    uint32_t count = 0;
+    if (PreviousCount(i.seq, count)) {
+      const LatPred& p = g_lat_pred[i.seq & (kLatPred - 1)];
+      if (IsShapeKey(i.key) && ShapeCheck())
+        if (const auto seen = g_shape_seen.find(i.key); seen != g_shape_seen.end()) ++g_shape_count[seen->second.cls][count != 0];
+      if (IsShapeKey(i.key) && ShapeMode() == 1 && ShapeSampled(i.frame))
+        REXLOG_INFO("[me3-shape] count frame {}: {} for ({:.3f} {:.3f} {:.3f})", i.frame, count, i.bounds.lo[0], i.bounds.lo[1], i.bounds.lo[2]);
+      if (p.seq == i.seq && p.answer)
+        (IsShapeKey(i.key) ? st_shape_audit[IsGroupKey(i.key)] : st_lat_audit)[p.answer == 2][count != 0].fetch_add(1, std::memory_order_relaxed);
+      if (CpuDecided(i.cpu)) st_cpu_cmp[i.cpu == 7][count != 0].fetch_add(1, std::memory_order_relaxed);
+      if (i.cpu == 7 && p.seq == i.seq && p.answer == 1) st_cpu_extra[count != 0].fetch_add(1, std::memory_order_relaxed);
+      LatentSlot& ls = LatentClaim(i.key);
+      if (ls.skip_occluded && i.frame > ls.skip_occluded) {  // the first real count after an occluded skip
+        if (i.frame - ls.skip_occluded <= 8) st_skip_audit[count != 0].fetch_add(1, std::memory_order_relaxed);
+        ls.skip_occluded = 0;
+      }
+      for (uint32_t b = 0; b < i.members.count; ++b) {
+        const ShapeMember& m = g_shape_members[i.members.first + b];
+        LatentSlot& ms = LatentClaim(m.key);
+        if (count == 0) {
+          LatentIssue mi = i;
+          mi.key = m.key;
+          mi.bounds = m.bounds;
+          ApplyLatentCount(ms.res, mi, 0, frame, confirm, max_age);
+        } else if (ms.res.any && ms.res.pixels == 0 && ms.res.frame <= i.frame) {
+          ms.res.any = false;  // one of them shows, not known which: each needs its own zeros again
+          ms.res.against = 0;
+        }
+      }
+      const LatTake take = ApplyLatentCount(ls.res, i, count, frame, confirm, max_age);
+      st_lat_take[take].fetch_add(1, std::memory_order_relaxed);
+      if (take != kTaken) st_lat_held.fetch_add(1, std::memory_order_relaxed);
+      const uint64_t lag = frame - i.frame;
+      st_lat_lag[lag >= 4 ? 4 : lag].fetch_add(1, std::memory_order_relaxed);
+      st_lat_collected.fetch_add(1, std::memory_order_relaxed);
+    } else if (frame < i.frame + 8 && r.seq.load(std::memory_order_relaxed) == i.seq &&
+               r.state.load(std::memory_order_relaxed) != kBroken &&
+               !(r.state.load(std::memory_order_relaxed) == kClosed && r.count.load(std::memory_order_relaxed) == 0)) {
+      break;  // not on the GPU yet: the later ones neither
+    } else {
+      st_lat_dropped.fetch_add(1, std::memory_order_relaxed);
+    }
+    g_lat_pending.pop_front();
+  }
+  if (g_lat_pending.size() > 65536) g_lat_pending.clear();
+}
+
+// Command 5's batch as planned before the original runs (one batch at a time: UE3's render thread).
+struct LatPlan {
+  uint32_t query = 0;
+  uint64_t key = 0;
+  Me2OcclusionBounds bounds;
+  uint8_t skip = kSkipNone;
+  uint8_t cpu = 0;
+  bool dup = false;
+  ShapeMembers members{};
+};
+std::vector<LatPlan> g_plan;
+std::vector<uint8_t> g_plan_saved;  // the batch's issue records before the compaction
+uint32_t g_plan_recs = 0, g_plan_n = 0, g_plan_impl = 0, g_plan_commander = 0;
+uint64_t g_plan_frame = ~uint64_t(0);
+bool g_plan_compacted = false, g_plan_main = false;
+
+// Lazarus's retest rules (me2_occlusion_umbra_retest_frames / _occluded) on the key's slot: whether this test may be
+// skipped (its read then answers the slot's count). ME3: a visible skip also waits for no zero being confirmed.
+uint8_t RetestSkip(LatentSlot& s, uint64_t key, const Me2OcclusionBounds& bounds, uint64_t frame, bool allow) {
+  static const uint64_t retest = uint64_t(REXCVAR_GET(me3_umbra_retest_frames));
+  static const uint64_t occ = uint64_t(REXCVAR_GET(me3_umbra_retest_occluded));
+  LatentResult& res = s.res;
+  const bool current = res.any && res.epoch == g_view_history.epoch;
+  if (allow && current) {
+    const uint64_t phase = retest > 1 ? (frame + ((key * 0x9E3779B97F4A7C15ull) >> 56)) % retest : 0;
+    // Lazarus 2026-10-28 23:5x (console: what a door opens on appeared late): a node last counted VISIBLE skips.
+    if (retest > 1 && phase != 0 && res.pixels != 0 && !res.against && frame - res.issued < retest)
+      return kSkipVisible;
+    // Lazarus 2026-11-03 / 11-04: an occluded node, its last test recent, its count fresh, the camera still (~3 degrees,
+    // 50 units) and the very box that was counted (an animated character's box moves a little each frame: re-tested).
+    if (occ > 1 && res.pixels == 0 && frame - res.issued < occ && frame - res.frame <= occ + 2 &&
+        CameraNear(res.frame, frame, 0.05f, 50.0f)) {
+      if (res.bounds.Same(bounds)) return kSkipOccluded;
+      st_skip_occ_moved.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  res.issued = frame;
+  if (current && res.pixels == 0) st_skip_occ_tested.fetch_add(1, std::memory_order_relaxed);
+  return kSkipNone;
+}
+
+// Before command 5: each test keyed (the main view's only), and with me3_umbra_latent 2 (the A/B 208 half on) and
+// 'allow_skip', the tests the retest rules or the CPU grid answer taken out of the batch. Returns the tests left.
+uint32_t LatentBefore(uint8_t* base, uint32_t commander, uint32_t recs, uint32_t n, bool allow_skip) {
+  const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
+  LatentCollect(frame);
+  if (g_lat_queries.size() > 16384) g_lat_queries.clear();
+  ++g_lat_batch;
+  g_plan.assign(n, LatPlan{});
+  g_plan_recs = recs;
+  g_plan_n = n;
+  g_plan_commander = commander;
+  g_plan_frame = frame;
+  g_plan_compacted = false;
+  // Only the main view's tests get keys (ObserveCamera's choice: the largest view, kept this frame); a scene capture's
+  // 'occluded' must not answer the main view's box of the same centre.
+  bool main = false;
+  const uint32_t view = Readable(commander, 0x58) ? LoadBE(base, commander + 0x50) : 0;
+  if (view && g_lat_view_latest == frame && Readable(view, 0x44)) {
+    const float area = LoadF(base, view + 0x3C) * LoadF(base, view + 0x40);
+    main = std::isfinite(area) && area > 0.0f && area >= 0.5f * g_main_area;
+  }
+  g_plan_main = main;
+  const bool live = LatentMode() == 2 && banjo::renut_gpu::Me3UmbraLatentAbOn();
+  const bool retest_on = allow_skip && live && banjo::renut_gpu::Me3UmbraRetestAbOn();
+  const bool cpu_test = main && CpuMode() && g_cpu.usable_frame == frame;
+  const bool cpu_skip = allow_skip && live && CpuMode() == 2 && banjo::renut_gpu::Me3UmbraCpuAbOn();
+  // The original reads the holder, its query and the box vertices unchecked (82FF6928, 82B65D68): only a plausibility
+  // test here (Readable takes the guest heap's lock: twice a test on the bottleneck thread).
+  const auto plausible = [](uint32_t va, uint32_t len) { return va >= 0x10000u && uint64_t(va) + len <= 0xFFFF0000ull; };
+  uint32_t skipped = 0;
+  if (main && ShapeCheck()) ShapeHalfFrame(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    LatPlan& p = g_plan[i];
+    const uint32_t rec = recs + i * 0x15u;
+    const uint32_t holder = LoadBE(base, rec + 1);
+    p.query = plausible(holder, 4) ? LoadBE(base, holder) : 0;
+    if (!p.query) continue;
+    LatQuery& q = g_lat_queries[p.query];  // pooled query objects: a node per object once, then none
+    if (q.plan == g_lat_batch) {  // one query object twice in a batch: its reads cannot tell the tests apart
+      p.dup = true;
+      g_plan[q.plan_idx].dup = true;
+    } else {
+      q.plan = g_lat_batch;
+      q.plan_idx = i;
+    }
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    LatPlan& p = g_plan[i];
+    if (!p.query || p.dup) continue;
+    const uint32_t rec = recs + i * 0x15u;
+    const uint32_t ntris = LoadBE(base, rec + 5), nverts = LoadBE(base, rec + 9), verts = LoadBE(base, rec + 0xD);
+    if (nverts == 8 && ntris == 12 && plausible(verts, 96)) {
+      float v[8][3];
+      for (uint32_t k = 0; k < 8; ++k)
+        for (uint32_t c = 0; c < 3; ++c) v[k][c] = LoadF(base, verts + 12 * k + 4 * c);
+      p.bounds = Me2OcclusionBounds::FromCorners(v);
+    }
+    if (!main) continue;
+    p.key = CentreKey(p.bounds);
+    const bool shape = !p.key && ShapeMode() && banjo::renut_gpu::Me3AbTargetOn(226);
+    if (shape) p.key = ShapeKey(base, verts, nverts, LoadBE(base, rec + 0x11), ntris, p.bounds);
+    if (!p.key) continue;
+    if (shape && ShapeMode() == 3 && IsGroupKey(p.key))
+      p.members = GroupMembers(base, verts, nverts, LoadBE(base, rec + 0x11), ntris);
+    LatentSlot& s = LatentClaim(p.key);
+    if (s.seen && s.seen + 1 == frame) (shape ? st_shape_repeat : st_lat_repeat).fetch_add(1, std::memory_order_relaxed);
+    if (live && s.seen && s.res.any && s.res.pixels == 0 && s.res.epoch == g_view_history.epoch) {
+      const uint64_t gap = frame - s.seen;
+      st_lat_gap[gap <= 1 ? 0 : gap <= 4 ? 1 : gap <= 10 ? 2 : gap <= 30 ? 3 : gap <= 110 ? 4 : 5].fetch_add(
+          1, std::memory_order_relaxed);
+    }
+    s.seen = frame;
+    if (shape)
+      p.cpu = 0;
+    else if (cpu_test)
+      p.cpu = CpuTest(base, verts, 8, frame);
+    else if (CpuMode())
+      st_cpu_nogrid.fetch_add(1, std::memory_order_relaxed);  // a main-view test with no usable grid this frame
+    // Grid mode 2 skips only an OCCLUDED answer (a 'visible' one draws the box, so the latent counts stay fresh for
+    // when the grid is unusable), and not against a positive count from the grid's frame or later.
+    const bool counted_visible = s.res.any && s.res.pixels != 0 && s.res.epoch == g_view_history.epoch &&
+                                 g_cpu.grid && s.res.frame >= g_cpu.grid->frame;
+    if (cpu_skip && p.cpu == 7 && counted_visible) st_cpu_overruled.fetch_add(1, std::memory_order_relaxed);
+    if (cpu_skip && p.cpu == 7 && !counted_visible) {
+      p.skip = kSkipCpu;
+    } else {
+      p.skip = RetestSkip(s, p.key, p.bounds, frame, retest_on && !(shape && ShapeMode() < 2));
+    }
+    if (p.skip) {
+      ++skipped;
+      st_skip_kind[p.skip].fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  if (!skipped) return n;
+  // The kept records to the front; the count lowered (restored in LatentAfter, before command 6).
+  const uint32_t impl = LoadBE(base, commander + 4);
+  g_plan_saved.assign(base + recs, base + recs + size_t(n) * 0x15u);
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (g_plan[i].skip) continue;
+    if (kept != i) std::memcpy(base + recs + kept * 0x15u, g_plan_saved.data() + size_t(i) * 0x15u, 0x15u);
+    ++kept;
+  }
+  *reinterpret_cast<uint32_t*>(base + impl + 0x1B4) = __builtin_bswap32(kept);
+  g_plan_impl = impl;
+  g_plan_compacted = true;
+  st_skip_batches.fetch_add(1, std::memory_order_relaxed);
+  st_skip_drawn.fetch_add(kept, std::memory_order_relaxed);
+  if (!kept) st_skip_empty.fetch_add(1, std::memory_order_relaxed);
+  return kept;
+}
+
+// After command 5: the batch put back (records and count) and each test's issue noted for its read and its count.
+void LatentAfter(uint8_t* base, uint32_t commander, uint64_t before) {
+  const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
+  if (g_plan_compacted) {
+    std::memcpy(base + g_plan_recs, g_plan_saved.data(), size_t(g_plan_n) * 0x15u);
+    *reinterpret_cast<uint32_t*>(base + g_plan_impl + 0x1B4) = __builtin_bswap32(g_plan_n);
+    g_plan_compacted = false;
+  }
+  if (commander != g_plan_commander || frame != g_plan_frame) return;  // not the batch planned (never seen)
+  g_plan_frame = ~uint64_t(0);                                         // a plan is used once
+  const uint64_t epoch = g_view_history.epoch;
+  for (uint32_t i = 0; i < g_plan_n; ++i) {
+    const LatPlan& p = g_plan[i];
+    st_lat_tests.fetch_add(1, std::memory_order_relaxed);
+    if (!p.query) {
+      st_lat_noissue.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    const uint64_t seq = LatestIssue(p.query);
+    LatQuery& q = g_lat_queries[p.query];
+    if (p.dup) {
+      st_lat_ambiguous.fetch_add(1, std::memory_order_relaxed);
+      q = {g_lat_batch, frame, seq, 0, {}, kSkipNone, 0, g_lat_batch, 0};  // read: 'visible'
+      continue;
+    }
+    if (p.skip) {
+      q = {g_lat_batch, frame, seq, p.key, p.bounds, p.skip, p.cpu, g_lat_batch, i, p.members};  // the older issue stays
+      st_lat_keyed.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    if (!seq || seq <= before) {
+      st_lat_noissue.fetch_add(1, std::memory_order_relaxed);
+      q = LatQuery{};
+      q.plan = g_lat_batch;
+      continue;
+    }
+    q = {g_lat_batch, frame, seq, p.key, p.bounds, kSkipNone, 0, g_lat_batch, i, p.members};
+    if (!p.key) {
+      (g_plan_main ? st_lat_nokey : st_lat_subview).fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    st_lat_keyed.fetch_add(1, std::memory_order_relaxed);
+    g_lat_pending.push_back({seq, p.key, frame, epoch, p.bounds, p.cpu, p.members});
+  }
+}
+
+// Lazarus's LatentAnswer: the newest count of the key, under the camera rules; kVisible when there is none.
+uint32_t LatentAnswer(uint64_t key, const Me2OcclusionBounds& current, uint64_t frame) {
+  static const uint64_t max_age = uint64_t(REXCVAR_GET(me3_umbra_latent_frames));
+  static const uint64_t still_age = uint64_t(REXCVAR_GET(me3_umbra_latent_still_frames));
+  static const float still_rot = float(REXCVAR_GET(me3_umbra_latent_still_rot));
+  static const float still_move = float(REXCVAR_GET(me3_umbra_latent_still_move));
+  static const float rot = float(REXCVAR_GET(me3_umbra_latent_rot));
+  static const float move_max = float(REXCVAR_GET(me3_umbra_latent_move));
+  static const bool turn = REXCVAR_GET(me3_umbra_latent_turn);
+  static const uint64_t turn_age = uint64_t(REXCVAR_GET(me3_umbra_latent_turn_frames));
+  LatentSlot* slot = LatentFind(key);
+  if (!slot || !slot->res.any || slot->res.epoch != g_view_history.epoch) {
+    st_lat_none.fetch_add(1, std::memory_order_relaxed);
+    return kVisible;
+  }
+  const LatentResult& res = slot->res;
+  const uint64_t age = frame - res.frame;
+  const bool turned = IsShapeKey(key) && !IsGroupKey(key);
+  if (turned && ShapeCheck()) ShapeShift(res.bounds, current);
+  if (res.pixels == 0 && !(turned && ShapeMode() == 3 ? NearlyContains(res.bounds, current) : res.bounds.Contains(current))) {
+    st_lat_bounds.fetch_add(1, std::memory_order_relaxed);  // the zero belongs to another (smaller) volume
+    return kVisible;
+  }
+  // ME3 (2026-12-22): a shape's 'occluded' holds only while the camera stays; no turn rules (a group's box is the box around
+  // several, so its leaving the screen says nothing about each). A single one may be older: Umbra re-tests it every ~30 frames.
+  if (IsShapeKey(key) && res.pixels == 0) {
+    static const uint64_t shape_age = std::max(max_age, uint64_t(REXCVAR_GET(me3_umbra_shapes_age)));
+    if (age > (IsGroupKey(key) ? max_age : shape_age) ||
+        !(CameraNear(res.frame, frame, 0.05f, 50.0f) ||
+          (ShapeMode() == 3 && !IsGroupKey(key) &&
+           (age <= max_age ? CameraNear(res.frame, frame, rot, move_max)
+                           : CameraNear(res.frame, frame, still_rot, still_move))))) {
+      st_lat_old.fetch_add(1, std::memory_order_relaxed);
+      return kVisible;
+    }
+    st_lat_hidden.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  // Lazarus (2026-11-04): an old 'occluded' of a box the camera turned away from and back to, the camera in place.
+  bool turn_old = false;
+  if (age > max_age && res.pixels == 0) {
+    float d_rot = 0.0f, d_move = 1e9f;
+    if (turn && age <= turn_age && CameraDelta(res.frame, frame, d_rot, d_move) && d_move <= move_max &&
+        BoxOnScreenAt(res.bounds, res.frame) && BoxLeftScreenSince(res.bounds, res.frame, frame)) {
+      turn_old = true;
+      st_lat_turn_old.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  if (!turn_old) {
+    if (age > max_age) {
+      if (!(res.pixels == 0 && age <= still_age && CameraNear(res.frame, frame, still_rot, still_move))) {
+        st_lat_old.fetch_add(1, std::memory_order_relaxed);
+        if (res.pixels == 0) st_lat_old_occ.fetch_add(1, std::memory_order_relaxed);
+        return kVisible;
+      }
+      st_lat_still.fetch_add(1, std::memory_order_relaxed);
+    } else if (res.pixels == 0 && !CameraNear(res.frame, frame, rot, move_max)) {
+      // A camera that only turned keeps the answer of a box that was wholly on screen at its count.
+      float d_rot = 0.0f, d_move = 1e9f;
+      if (turn && CameraDelta(res.frame, frame, d_rot, d_move) && d_move <= move_max &&
+          BoxOnScreenAt(res.bounds, res.frame)) {
+        st_lat_turn_kept.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        st_lat_moved.fetch_add(1, std::memory_order_relaxed);
+        return kVisible;
+      }
+    }
+  }
+  (res.pixels ? st_lat_visible : st_lat_hidden).fetch_add(1, std::memory_order_relaxed);
+  if (res.pixels == 0)
+    st_lat_age[age <= 2 ? 0 : age <= 5 ? 1 : age <= 10 ? 2 : age <= 20 ? 3 : 4].fetch_add(1, std::memory_order_relaxed);
+  return res.pixels;
+}
+
+// This frame's test of 'query' (GetData, untagged), or null when it is not of a keyed batch of this frame.
+const LatQuery* LatentQuery(uint32_t query) {
+  const auto it = g_lat_queries.find(query);
+  if (it == g_lat_queries.end()) return nullptr;
+  if (it->second.frame != g_sa2_game_frames.load(std::memory_order_relaxed) || LatestIssue(query) != it->second.seq) {
+    if (it->second.skip) st_skip_unmatched.fetch_add(1, std::memory_order_relaxed);
+    return nullptr;
+  }
+  return &it->second;
+}
+
+// A test's latent answer; a group with no 'hidden' of its own is hidden when each of its boxes is (me3_umbra_shapes 3),
+// unless the very same group was last counted visible.
+uint32_t TestAnswer(const LatQuery& q, uint64_t frame) {
+  const uint32_t own = LatentAnswer(q.key, q.bounds, frame);
+  if (own == 0 || !q.members.count) return own;
+  st_member_groups.fetch_add(1, std::memory_order_relaxed);
+  if (const LatentSlot* s = LatentFind(q.key); s && s->res.any && s->res.pixels && s->res.epoch == g_view_history.epoch) {
+    st_member_visible.fetch_add(1, std::memory_order_relaxed);
+    return own;
+  }
+  for (uint32_t b = 0; b < q.members.count; ++b) {
+    const ShapeMember& m = g_shape_members[q.members.first + b];
+    if (LatentAnswer(m.key, m.bounds, frame) != 0) {
+      st_member_unknown.fetch_add(1, std::memory_order_relaxed);
+      return own;
+    }
+  }
+  st_member_hidden.fetch_add(1, std::memory_order_relaxed);
+  return 0;
+}
+
+// The read of a skipped test (no box drawn, the query's issue an older one): the CPU's answer or the slot's count.
+uint32_t SkippedAnswer(const LatQuery& q) {
+  const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
+  uint32_t count;
+  if (q.skip == kSkipCpu) {
+    count = q.cpu == 7 ? 0u : kVisible;
+    st_cpu_answered[q.cpu == 7].fetch_add(1, std::memory_order_relaxed);
+  } else {
+    count = TestAnswer(q, frame);
+  }
+  if (count == 0) {
+    st_skip_read_occ.fetch_add(1, std::memory_order_relaxed);
+    if (LatentSlot* s = LatentFind(q.key)) s->skip_occluded = frame;
+  } else {
+    st_skip_read_vis.fetch_add(1, std::memory_order_relaxed);
+  }
+  return count;
+}
+
+// Umbra's read of a drawn test: the latent answer when the query's issue is one of this frame's keyed batches; false
+// otherwise (then the read is answered as before).
+bool LatentRead(const LatQuery* q, uint32_t& count) {
+  if (!q) {
+    st_lat_unmatched.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  st_lat_reads.fetch_add(1, std::memory_order_relaxed);
+  count = q->key ? TestAnswer(*q, q->frame) : kVisible;
+  g_lat_pred[q->seq & (kLatPred - 1)] = {q->seq, uint8_t(count == 0 ? 2 : 1)};
+  if (IsShapeKey(q->key)) {
+    st_shape_answer[count == 0].fetch_add(1, std::memory_order_relaxed);
+    if (ShapeMode() < 2) count = kVisible;
+  }
+  return true;
+}
+
+void LatentReport(int64_t seconds) {
+  if (!LatentMode()) return;
+  ShapeReport(seconds);
+  const auto x = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
+  uint64_t age[5], audit[2][2], take[kTakeKinds], lag[5];
+  for (int i = 0; i < 5; ++i) age[i] = x(st_lat_age[i]);
+  for (int i = 0; i < 5; ++i) lag[i] = x(st_lat_lag[i]);
+  for (int i = 0; i < kTakeKinds; ++i) take[i] = x(st_lat_take[i]);
+  const uint64_t epochs = g_view_history.epoch - g_lat_epoch_reported;
+  g_lat_epoch_reported = g_view_history.epoch;
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 2; ++j) audit[i][j] = x(st_lat_audit[i][j]);
+  REXLOG_INFO("[me3-umbra-latent] {} s, mode {}: tests {} (keyed {}, no box key {}, other views {}, no issue {}, "
+              "ambiguous {}; key tested the frame before {}); counts collected {} (not taken {}: camera epoch {} / order {} "
+              "/ zero too stale to start {} / awaiting confirm {}; arrived 0/1/2/3/4+ frames after the issue "
+              "{}/{}/{}/{}/{}), dropped {}; reads {} (not of a keyed batch {}): occluded {} / visible {} / no count {} / too old {} "
+              "/ camera moved {} / other volume {} / turn kept {} / turn old {} / still {}; occluded ages 1-2/3-5/6-10/"
+              "11-20/21+ {}/{}/{}/{}/{}; audit against the read's own GPU count: occluded->zero {} / occluded->NONZERO "
+              "{} / visible->zero {} / visible->nonzero {}; answered occluded {}, A/B 208 off reads {}, real counts "
+              "kept {}; camera epochs this report {} (now {}); slots {}; pending {}",
+              seconds, LatentMode(), x(st_lat_tests), x(st_lat_keyed), x(st_lat_nokey), x(st_lat_subview),
+              x(st_lat_noissue), x(st_lat_ambiguous), x(st_lat_repeat), x(st_lat_collected), x(st_lat_held),
+              take[kTakeEpoch], take[kTakeOrder], take[kTakeStale], take[kTakeConfirm], lag[0], lag[1], lag[2], lag[3],
+              lag[4], x(st_lat_dropped), x(st_lat_reads), x(st_lat_unmatched), x(st_lat_hidden), x(st_lat_visible),
+              x(st_lat_none), x(st_lat_old), x(st_lat_moved), x(st_lat_bounds), x(st_lat_turn_kept),
+              x(st_lat_turn_old), x(st_lat_still), age[0], age[1], age[2], age[3], age[4], audit[1][0], audit[1][1],
+              audit[0][0], audit[0][1], x(st_lat_given), x(st_lat_ab_off), x(st_lat_real), epochs, g_view_history.epoch,
+              g_lat_used, g_lat_pending.size());
+  REXLOG_INFO("[me3-umbra-skip] {} s (retest visible every {} frames, occluded every {}; CPU answers {}): batches "
+              "compacted {} (wholly skipped {}), tests drawn of them {}; skipped: visible {} / occluded {} / CPU {}; "
+              "occluded nodes re-tested {} (box not the counted one {}); skipped reads answered occluded {} / visible "
+              "{} (not matched {}); audit, the first real count after an occluded skip: zero {} / NONZERO {}",
+              seconds, REXCVAR_GET(me3_umbra_retest_frames), REXCVAR_GET(me3_umbra_retest_occluded),
+              CpuMode() == 2 ? "on" : "off", x(st_skip_batches), x(st_skip_empty), x(st_skip_drawn),
+              x(st_skip_kind[kSkipVisible]), x(st_skip_kind[kSkipOccluded]), x(st_skip_kind[kSkipCpu]),
+              x(st_skip_occ_tested), x(st_skip_occ_moved), x(st_skip_read_occ), x(st_skip_read_vis),
+              x(st_skip_unmatched), x(st_skip_audit[0]), x(st_skip_audit[1]));
+  REXLOG_INFO("[me3-umbra-gaps] {} s: keys last counted occluded, re-tested by Umbra after 0-1/2-4/5-10/11-30/31-110/"
+              "111+ frames {}/{}/{}/{}/{}/{}; occluded counts dropped as too old (read answered visible) {} (many with "
+              "gaps over me3_umbra_latent_frames: try me3_umbra_latent_still_frames = 240, Lazarus's code default)",
+              seconds, x(st_lat_gap[0]), x(st_lat_gap[1]), x(st_lat_gap[2]), x(st_lat_gap[3]), x(st_lat_gap[4]),
+              x(st_lat_gap[5]), x(st_lat_old_occ));
+  if (!CpuMode()) return;
+  uint64_t cmp[2][2];
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 2; ++j) cmp[i][j] = x(st_cpu_cmp[i][j]);
+  const uint64_t frames = x(st_cpu_frames), usable_age = x(st_cpu_age);
+  const uint64_t unusable[3] = {x(st_cpu_unusable[0]), x(st_cpu_unusable[1]), x(st_cpu_unusable[2])};
+  const uint64_t usable = frames >= unusable[0] + unusable[1] + unusable[2]
+                              ? frames - unusable[0] - unusable[1] - unusable[2] : 0;
+  // The newest grid's depths (the convention check): nearest / farthest percentiles 0/1/10/50/90/99/100.
+  std::string depths = "no grid";
+  if (auto grid = renut::gpu::OcclusionDepthLatest(); grid && !grid->cells.empty()) {
+    std::vector<float> nearest, farthest;
+    for (size_t i = 0; i + 1 < grid->cells.size(); i += 2) {
+      nearest.push_back(grid->cells[i]);
+      farthest.push_back(grid->cells[i + 1]);
+    }
+    std::sort(nearest.begin(), nearest.end());
+    std::sort(farthest.begin(), farthest.end());
+    const auto pct = [](const std::vector<float>& v) {
+      const size_t k = v.size();
+      return fmt::format("{:.5g}/{:.5g}/{:.5g}/{:.5g}/{:.5g}/{:.5g}/{:.5g}", v[0], v[k / 100], v[k / 10], v[k / 2],
+                         v[k * 9 / 10], v[k * 99 / 100], v[k - 1]);
+    };
+    depths = fmt::format("grid of frame {} {}x{}: nearest {}, farthest {}", grid->frame, grid->width, grid->height,
+                         pct(nearest), pct(farthest));
+  }
+  const uint64_t tests = x(st_cpu_tests);
+  REXLOG_INFO("[me3-umbra-cpu] {} s, mode {}: depth captures {} (full-size depth resolves reduced), frames noted {}, "
+              "grid usable {} (age {:.1f} frames), not usable: none or too old {} / camera epoch {} / camera moved {}; "
+              "new grids {}; tests {} (no usable grid {}): occluded {} / visible {} / near plane {} / not wholly on its "
+              "screen {}; {:.0f} us a frame; against the GPU counts: CPU occluded / GPU occluded {}, CPU occluded / "
+              "GPU VISIBLE {}, CPU visible / GPU occluded {}, both visible {}; added over latent (CPU occluded, latent "
+              "answered visible) by GPU count zero {} / NONZERO {}; CPU occluded overruled by a newer visible count {}; "
+              "reads answered occluded {} / visible {}; {}",
+              seconds, CpuMode(), renut::gpu::OcclusionDepthCaptures(), frames, usable,
+              usable ? double(usable_age) / double(usable) : 0.0, unusable[0], unusable[1], unusable[2],
+              x(st_cpu_grids), tests, x(st_cpu_nogrid), x(st_cpu_occ), x(st_cpu_vis), x(st_cpu_near),
+              x(st_cpu_offscreen), frames ? double(x(st_cpu_test_ns)) / 1000.0 / double(frames) : 0.0, cmp[1][0],
+              cmp[1][1], cmp[0][0], cmp[0][1], x(st_cpu_extra[0]), x(st_cpu_extra[1]), x(st_cpu_overruled),
+              x(st_cpu_answered[1]), x(st_cpu_answered[0]), depths);
 }
 
 // ---- the report (every me3_occlusion_queries_report_s seconds) -------------------------------------------------------
@@ -770,6 +2108,7 @@ void MaybeReport() {
                           double(us[1]) / 1000.0, n[2], double(us[2]) / 1000.0);
   }
   REXLOG_INFO("[me3-queries-wait] {} s: {}(the wait's start: where the query was)", now - prev, halves);
+  LatentReport(now - prev);  // ME3 (2026-12-22, me3_umbra_latent)
 }
 
 }  // namespace
@@ -785,6 +2124,41 @@ bool Me3RasterCutWindow() {
 }
 
 uint64_t Me3QuerySerial() { return g_seq.load(std::memory_order_relaxed); }
+
+// ME3 (2026-12-22, me3_umbra_latent): command 5's hook (me3_occlusion_raster.cpp). Before the original: the batch
+// planned and its skipped tests taken out (returns the tests left; only with 'allow_skip': the hook's mode-0 path); after
+// it: the batch put back and its issues noted ('before' = Me3QuerySerial() before the original). UE3's render thread.
+bool Me3UmbraLatentOn() {
+#if SA2_RENUT_RENDERER
+  return LatentActive() && banjo::renut_gpu::Active();
+#else
+  return false;
+#endif
+}
+// Lazarus's "no forced kick" (2026-12-22, second pass): command 6 kicks the command buffer when command 5 counted tests
+// ([commander+0x6C]); latent answers never wait for this batch's counts, so with them live the counter is cleared.
+bool Me3UmbraLatentLive() {
+#if SA2_RENUT_RENDERER
+  return LatentMode() == 2 && LatentActive() && banjo::renut_gpu::Active();
+#else
+  return false;
+#endif
+}
+uint32_t Me3UmbraLatentBefore(uint8_t* base, uint32_t commander, uint32_t recs, uint32_t n, bool allow_skip) {
+#if SA2_RENUT_RENDERER
+  return Me3UmbraLatentOn() ? LatentBefore(base, commander, recs, n, allow_skip) : n;
+#else
+  (void)base, (void)commander, (void)recs, (void)allow_skip;
+  return n;
+#endif
+}
+void Me3UmbraLatentAfter(uint8_t* base, uint32_t commander, uint64_t before) {
+#if SA2_RENUT_RENDERER
+  if (LatentMode()) LatentAfter(base, commander, before);  // always: the batch must be put back
+#else
+  (void)base, (void)commander, (void)before;
+#endif
+}
 void Me3TagPrediction(uint32_t query, uint64_t before, uint8_t prediction, const Me3BoxAudit* box) {
   if (!query) return;
   const uint64_t seq = LatestIssue(query);
@@ -801,33 +2175,58 @@ bool Me3SkipUmbraView() {
 #endif
 }
 
+#if SA2_RENUT_RENDERER
+namespace {
+void InstallQueryHooks() {
+  static const bool installed = [] {
+    g_occlusion_before_draw = BeforeDraw;
+    g_occlusion_after_draw = AfterDraw;
+    g_occlusion_kick_wanted = KickWanted;  // ME3 (2026-12-14, me3_occlusion_queries_kick)
+    render_thread::SetCarriedOp(CarriedOcclusion);
+    return true;
+  }();
+  (void)installed;
+}
+uint64_t NewIssue(uint32_t query) {
+  const uint64_t seq = g_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  Record& r = g_records[seq & (kRecords - 1)];
+  r.state.store(kOpen, std::memory_order_relaxed);
+  r.count.store(0, std::memory_order_relaxed);
+  r.frame.store(g_sa2_game_frames.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  r.seq.store(seq, std::memory_order_release);
+  SetLatestIssue(query, seq);
+  st_begun.fetch_add(1, std::memory_order_relaxed);
+  return seq;
+}
+}  // namespace
+// me3_native_umbra_tests.cpp: a box test's BEGIN and END as one record; its queue item runs *Me3QueryRenderOp() around the
+// box. Null: queries off, or not Renut's.
+using Me3QueryOp = void (*)(uint64_t end_seq, uint64_t begin_seq);
+Me3QueryOp Me3QueryRenderOp() {
+  if (!banjo::renut_gpu::Active() || !Enabled()) return nullptr;
+  InstallQueryHooks();
+  return CarriedOcclusion;
+}
+uint64_t Me3QueryIssue(uint32_t query) {
+  st_ended.fetch_add(1, std::memory_order_relaxed);
+  return NewIssue(query);
+}
+bool Me3QueryCount(uint64_t seq, uint32_t& count) { return PreviousCount(seq, count); }
+#endif
+
 REX_EXTERN(__imp__sub_82E81F80);
 REX_HOOK_RAW(sub_82E81F80) {
 #if SA2_RENUT_RENDERER
   const uint32_t query = ctx.r3.u32, flags = ctx.r4.u32;
   if (query && (flags & 3) && banjo::renut_gpu::Active() && Enabled() && LoadBE(base, query + 4) == 9) {
-    static const bool installed = [] {
-      g_occlusion_before_draw = BeforeDraw;
-      g_occlusion_after_draw = AfterDraw;
-      g_occlusion_kick_wanted = KickWanted;  // ME3 (2026-12-14, me3_occlusion_queries_kick)
-      render_thread::SetCarriedOp(CarriedOcclusion);
-      return true;
-    }();
-    (void)installed;
+    InstallQueryHooks();
     static const bool carry = REXCVAR_GET(me3_occlusion_queries_carry);
     const uint32_t device = LoadBE(base, query);
     if (device && !renut::gpu::IsRecordingCommandBuffer(device)) {
       // A Begin*Vertices draw before the BEGIN / END belongs before it (Umbra's test box: BeginIndexedVertices).
       renut::gpu::FlushDeferredVertices(device);
       if (flags & 2) {
-        const uint64_t seq = g_seq.fetch_add(1, std::memory_order_relaxed) + 1;
-        Record& r = g_records[seq & (kRecords - 1)];
-        r.state.store(kOpen, std::memory_order_relaxed);
-        r.count.store(0, std::memory_order_relaxed);
-        r.frame.store(g_sa2_game_frames.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        r.seq.store(seq, std::memory_order_release);
-        SetLatestIssue(query, seq);
-        st_begun.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t seq = NewIssue(query);
         if (carry)
           render_thread::CarryBegin(seq);
         else
@@ -864,9 +2263,34 @@ extern "C" bool Me3OcclusionGetData(PPCContext& ctx, uint8_t* base) {
   // carry an older zero from the other A/B half. Never consult it for a
   // skipped command 5. Keep the guest command 6 and its refcounts intact.
   const bool skipped = tag == kTagUmbra && Me3UmbraReadSkipped();
+  // ME3 (2026-12-22, me3_umbra_retest_* / me3_umbra_cpu 2): a test command 5 skipped (no box drawn): its query's issue
+  // is an older one (maybe of another box), so never Answer(): the answer kept for it.
+  const LatQuery* latent_query = tag == kTagUmbra && !skipped && LatentMode() ? LatentQuery(query) : nullptr;
+  if (latent_query && latent_query->skip) {
+    const uint32_t answer = SkippedAnswer(*latent_query);
+    if (out) *reinterpret_cast<uint32_t*>(base + out) = __builtin_bswap32(answer);
+    ctx.r3.u64 = 0;  // S_OK
+    MaybeReport();
+    return true;
+  }
   uint32_t count = skipped ? kVisible : Answer(query, tag, tag == kTagUmbra ? 0 : wait_us, outcome, seq);
   if (skipped) banjo::renut_gpu::Me3UmbraVisible();
-  if (tag == kTagUmbra && outcome == kOutLateSame && seq) UmbraLatePush(seq);  // diagnostic: its count, later
+  if (tag == kTagUmbra && outcome == kOutLateSame && seq && !LatentMode()) UmbraLatePush(seq);  // diagnostic, later
+  // ME3 (2026-12-22, me3_umbra_latent): Umbra's read answered from earlier frames' counts of the same test box (mode 2,
+  // and not in the off half of A/B 208); a real count of this very issue (rare: already on the GPU) is kept.
+  if (tag == kTagUmbra && !skipped && LatentMode()) {
+    uint32_t latent = kVisible;
+    if (!latent_query && !LatentActive()) {
+      st_lat_ab_off.fetch_add(1, std::memory_order_relaxed);  // the off half of A/B 208: no batch was planned
+    } else if (LatentRead(latent_query, latent) && LatentMode() == 2) {
+      if (outcome == kOutZero || outcome == kOutNonzero) {
+        st_lat_real.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        count = latent;
+        if (!latent) st_lat_given.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  }
   // me3_occlusion_queries_cut_visible_frames: right after a camera cut, UE3's own "no pixels" answers (from the old
   // camera) are visible. Not Umbra's (ME2: tags 1-4 only).
   if (tag != kTagUmbra && count == 0 && CutVisibleFrames() > 0) {
@@ -920,6 +2344,7 @@ REX_HOOK_RAW(sub_82A098C0) {
     }
     ObserveCamera(base, ctx.r3.u32);
     UmbraLateDrain();
+    if (LatentActive()) LatentCollect(g_sa2_game_frames.load(std::memory_order_relaxed));  // ME3 (2026-12-22)
     MaybeReport();
   }
 #endif

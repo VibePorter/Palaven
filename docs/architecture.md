@@ -58,15 +58,38 @@ console would stall the game.
 | `app/me3_src/me3_hooks.cpp` | the D3D hook table for ME3 |
 | `me3_occlusion_queries.cpp`, `me3_occlusion_raster.cpp` | real answers for UE3's occlusion queries; the CPU rasterizer for Umbra's tests |
 | `me3_perf_hooks.cpp`, `me3_state_census.cpp` | render-thread hooks ported from ME2, state census |
+| `me3_prepass_batch.cpp`, `me3_base_batch.cpp`, `me3_static_replay.cpp` | static meshes that share their draw state drawn in groups: depth prepass and main colour pass (section 5) |
+| `me3_native_setters.cpp`, `me3_native_mesh_params.cpp`, `me3_native_material.cpp`, `me3_native_umbra_tests.cpp` | native versions of hot render-thread functions: draw state, mesh and material parameters, Umbra's test boxes |
+| `me3_light_lists.cpp` | per object, walks only the lights that can affect it |
+| `me3_gfx_switches.cpp` | switches for the game's own graphics features (its anti-aliasing, ambient occlusion, light shafts, ...) |
+| `me3_draw_census.cpp`, `me3_light_shadow_batch.cpp`, `me3_shader_origin.cpp` | counters and traces for development |
 | `me3_me2_import.cpp`, `me3_me2_save.cpp` | the ME2 character import ([me2-import.md](me2-import.md)) |
-| `me3_button_icons.cpp`, `me3_start_prompt.cpp`, `me3_gameover_layout.cpp` | Switch button glyphs and prompts |
+| `me3_button_icons.cpp`, `me3_start_prompt.cpp`, `me3_gameover_layout.cpp` | Switch button glyphs and prompts; `me3_interrupt_colour.h` recolours the Paragon interrupt prompt |
 | `me3_language.cpp`, `me3_postprocess.cpp`, `me3_gyro_menu.cpp`, `me3_ini_override.cpp` | language choice, post-effect and gyro option rows, the game's ini settings |
 | `me3_offline_menu.cpp`, `me3_network_offline.cpp`, `me3_network_indicator.cpp`, `me3_connection_timeout.cpp`, `me3_stubs.cpp` | offline play: online menus hidden, network waits shortened |
 | `me3_gaw_monitor.cpp`, `me3_reaper_save_observer.cpp` | Galaxy at War terminal and the main menu's Reaper map, offline |
 | `me3_lzx.cpp` | XMem LZX decompression of the game's packages |
 | `app/me2_src/` | code shared with ME2: start-up, `BuiltInConfig()` (both games' defaults), culling, natives, menus |
 
-## 5. Folders
+## 5. Less work for the render thread
+
+UE3's render thread draws each static mesh by itself: it sets the shaders, the material, the light map and the
+transform, then draws. That thread, not the GPU, limits the frame rate in busy scenes. Three ideas reduce its work:
+
+- **Skip what is hidden.** The game's Umbra library draws test boxes and asks the GPU whether any pixel was visible.
+  The GPU's answer comes a frame or more too late, so the port used to answer "visible" every time.
+  `me3_umbra_latent` and `me3_umbra_shapes` use the answers of earlier frames instead: an object is hidden only after
+  repeated fresh "nothing visible" answers, and camera cuts clear the table.
+- **Group what is alike.** Neighbours in a static mesh list often differ only in transform and light map. The first
+  mesh of a group goes through the game's code; the rest are attached to it with only their own data. Meshes that do
+  not fit stay with the game's code. The colour pass has three lists: `sub_829D5448` (light per vertex),
+  `sub_829D4ED8` and `sub_829D5278` (light map textures).
+- **Do the same work natively.** Small functions called for every draw are rewritten in C++.
+
+Each part has its own switch. Most groupings and native functions also have a check mode that compares their result
+with the game's own code ([measuring.md](measuring.md)).
+
+## 6. Folders
 
 | Folder | |
 | :--- | :--- |

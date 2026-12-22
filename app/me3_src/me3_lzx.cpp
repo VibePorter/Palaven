@@ -312,9 +312,7 @@ void Check(PPCContext& ctx, uint8_t* base, uint64_t& native_us, uint64_t& origin
                what, flags, dst, dst_len, src, src_len, at);
 }
 
-}  // namespace
-
-REX_HOOK_RAW(sub_824BC828) {  // appDecompressMemory(flags, dst, dst size, src, src size)
+void Decompress(PPCContext& ctx, uint8_t* base) {  // the hook's body: sub_824BC828
   static const bool enabled = REXCVAR_GET(me3_native_lzx);
   if (!enabled || (ctx.r3.u32 & 15) != 4) {  // off, or zlib / LZO
     __imp__sub_824BC828(ctx, base);
@@ -358,4 +356,26 @@ REX_HOOK_RAW(sub_824BC828) {  // appDecompressMemory(flags, dst, dst size, src, 
   g_total_us.fetch_add(us, std::memory_order_relaxed);
   g_total_blocks.fetch_add(1, std::memory_order_relaxed);
   Report(t1);
+}
+
+}  // namespace
+
+// ME3 (2026-12-22): me3_shader_origin.cpp (diagnostic, off by default): each block, searched for the traced shaders.
+bool Me3ShaderOriginOn();
+void Me3ShaderOriginBlock(uint8_t* base, uint32_t flags, uint32_t dst, uint32_t dst_len, const uint8_t* src_copy,
+                          uint32_t src, uint32_t src_len, uint32_t result);
+
+REX_HOOK_RAW(sub_824BC828) {  // appDecompressMemory(flags, dst, dst size, src, src size)
+  static const bool origin = Me3ShaderOriginOn();
+  if (!origin) [[likely]] {
+    Decompress(ctx, base);
+    return;
+  }
+  const uint32_t flags = ctx.r3.u32, dst = ctx.r4.u32, dst_len = ctx.r5.u32, src = ctx.r6.u32, src_len = ctx.r7.u32;
+  // Copied first: the block may be decompressed over its source.
+  static thread_local std::string copy;
+  copy.assign(reinterpret_cast<const char*>(Raw(base, src)), src_len);
+  Decompress(ctx, base);
+  Me3ShaderOriginBlock(base, flags, dst, dst_len, reinterpret_cast<const uint8_t*>(copy.data()), src, src_len,
+                       ctx.r3.u32);
 }

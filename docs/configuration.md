@@ -68,10 +68,43 @@ me3_hide_communicating = true
 | `me3_occlusion_geometry_guard`, `me3_occlusion_cell_conservative` | guards for the live rasterizer: keep on |
 | `me3_prepass_umbra_cut` | skip small occluders in the depth prepass (`20` = the game's own threshold, `0` off) |
 
+### Experimental performance
+
+Newer work, mostly for UE3's render thread. It is **off by default** (`me3_game_aa`: the game's own setting) while it
+is being tested on the console. The gains are from one place, standing still in the Earth prologue on a handheld
+console; expect less from the Umbra settings while the camera moves.
+
+| Key | | Gain a frame |
+| :--- | :--- | :--- |
+| `me3_umbra_latent` | answer Umbra's visibility tests from earlier frames' GPU counts (`2` = on). An object can appear a moment late | 2.8 ms |
+| `me3_umbra_shapes` | the same for tests that are not a plain box (`2` = on; needs `me3_umbra_latent = 2`) | 3.8 ms |
+| `me3_prepass_batch` | draw the depth prepass's static meshes in groups | 2.0 ms |
+| `me3_base_batch`, `me3_base_batch_textures` | the same for the main colour pass: vertex light maps, light map textures | 0.6 ms, none measurable |
+| `me3_base_batch_textures2` | the main colour pass's third list | none measurable |
+| `me3_instancing` | copies of one mesh in the prepass groups in one draw call | none measurable |
+| `me3_light_lists` | look only at the lights that matter for each object | none measurable |
+| `me3_native_setters` | native draw state setters | none measurable |
+| `me3_native_mesh_params`, `me3_native_material`, `me3_native_umbra_tests` | native mesh and material parameter setters, native Umbra test boxes | 0.6, 0.6, 0.4 ms (all together 1.3 ms) |
+| `me3_constants_skip_same`, `me3_blocks_skip_same`, `me3_ring_relaxed_wake` | skip repeated constant uploads; a cheaper check before waking the renderer thread | none measurable |
+| `me3_game_aa` | `0` turns the game's own FXAA off (the port's, `me2_renut_fxaa`, stays) | 2.4 ms of GPU time |
+
+Do not use the Umbra settings in Ryujinx: it answers every occlusion query with 0 ([install.md](install.md)).
+
+### The game's own graphics features
+
+`-1` leaves the game's choice, `0` turns the feature off, `1` on. Not timed on the console yet.
+
+| Key | |
+| :--- | :--- |
+| `me3_ambient_occlusion`, `me3_film_grain`, `me3_light_shafts` | ambient occlusion, film grain, light shafts |
+| `me3_dominant_shadows`, `me3_light_env_shadows` | the main light's whole-scene shadows; characters' shadows from their light environment |
+| `me3_composite_lights` | lights without shadows join an object's light environment instead of drawing it once more |
+
 ### Game
 
 | Key | |
 | :--- | :--- |
+| `me3_interrupt_paragon_colour` | the Paragon interrupt prompt with bright letters on a blue glow instead of one flat colour (on) |
 | `me3_language` | `default`, `english`, `german`, `french`, `spanish`, `italian`, `japanese`, `polish`, `russian` or `system` |
 | `me3_me2_import`, `me3_me2_import_dir`, `me3_me2_import_all` | the ME2 import ([me2-import.md](me2-import.md)) |
 | `me3_menu_hide_multiplayer`, `me3_menu_hide_online_settings`, `me3_pause_hide_online` | hide the online entries |
@@ -87,7 +120,7 @@ me3_hide_communicating = true
 
 ### Logs and diagnostics
 
-`log_level`, `switch_profile_report` / `switch_profile_stacks` (see [measuring.md](measuring.md)) and the many
-`*_diag_*` / `*_trace` / `*_verify` keys, all off by default. Turn one on for a single run when a guide or an issue
+`log_level`, `switch_profile_report` / `switch_profile_stacks` / `switch_profile_freeze_ms` (see [measuring.md](measuring.md)) and the many
+`*_diag_*` / `*_trace` / `*_check` / `*_census` keys, all off by default. Turn one on for a single run when a guide or an issue
 asks for it: most cost frame rate. A/B test keys (`banjo_renut_ab_target`) are for measurements only; remove them
 afterwards.

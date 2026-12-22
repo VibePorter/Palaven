@@ -284,6 +284,7 @@ REXCVAR_DEFINE_BOOL(sa2_renut_lean_diagnostics, true, "SA2/Renderer",
                     "draw and stream dumps' checks are made once instead of a call per draw")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DECLARE(bool, me3_instancing_base);  // ME3 (2026-12-22): backend/queued.cpp
 REXCVAR_DECLARE(bool, sa2_renut_neon_compare);  // sa2-nx (2026-10-20): backend/queued.cpp
 
 namespace renut::gpu {
@@ -832,6 +833,9 @@ public:
     deferred_[slot].clear();
   }
 
+  // The size of the buffer a span is part of.
+  u32 ChunkBytes(const PoolSpan &span) const { return u32(std::min<uint64_t>(chunks_[span.chunk].size, 0xFFFFFFF0ull)); }
+
   // Host memory the chunks hold.
   uint64_t Bytes() const {
     uint64_t bytes = 0;
@@ -859,7 +863,11 @@ private:
   u32 AddChunk(uint64_t min_size) {
     const uint64_t size = std::max(kChunkSize, min_size + kChunkGuard);  // ME3 (2026-12-13, port 397): + the guard
     auto buffer = State().device->createBuffer(plume::RenderBufferDesc::UploadBuffer(
-        size, plume::RenderBufferFlag::VERTEX | plume::RenderBufferFlag::INDEX));
+        size, plume::RenderBufferFlag::VERTEX | plume::RenderBufferFlag::INDEX |
+                  // ME3 (me3_instancing_base): read by address too (CONSTANT: plume's Vulkan buffer gets an address)
+                  (REXCVAR_GET(me3_instancing_base)
+                       ? plume::RenderBufferFlag::CONSTANT | plume::RenderBufferFlag::DEVICE_ADDRESSABLE
+                       : plume::RenderBufferFlag::NONE)));
     void *mapped = buffer ? buffer->map() : nullptr;
     if (!mapped)
       return UINT32_MAX;
@@ -3535,6 +3543,39 @@ bool StreamDumpLog(const ShaderRecord &vs, u32 stream, const StreamSource &src, 
   return true;
 }
 
+// Checks a stream's cached copy against the guest's bytes (once an interval) and drops one that is out of date.
+[[gnu::always_inline]] inline void ProveCachedStream(CachedStream &cached, const StreamKey &key) {
+  if (cached.copy && banjo::renut_gpu::ExactStreamsOn()) {
+    // banjo-nx (2026-10-17): banjo_renut_exact_streams. The copy's guest bytes hashed whole on its first use
+    // after each kick; changed, it is dropped and the stream converted below, as an uncached one.
+    if (cached.proven_flush != g_flush_serial &&
+        CardsProve(key.guest, size_t(key.count) * key.stride, cached.proven_flush, cached.hash)) {
+      cached.proven_flush = g_flush_serial;  // banjo-nx: banjo_renut_store_cards
+    } else if (cached.proven_flush != g_flush_serial &&
+               SparseProves(cached.trust, key.guest, size_t(key.count) * key.stride, g_stream_cache_frame)) {
+      cached.proven_flush = g_flush_serial;  // ME2: me2_renut_sparse_checks
+    } else if (cached.proven_flush != g_flush_serial) {
+      const bool same = ExactHash(key.guest, size_t(key.count) * key.stride) == cached.hash;
+      SparseAfterFull(cached.trust, same, key.guest, size_t(key.count) * key.stride, g_stream_cache_frame);
+      g_card_diag[7] += same && cached.proven_flush != UINT64_MAX && banjo::renut_gpu::StoreCardsVerifyOn();
+      banjo::renut_gpu::CountExactCheck(uint64_t(key.count) * key.stride, !same,
+                                        cached.exact_frame == g_stream_cache_frame);
+      cached.exact_frame = g_stream_cache_frame;
+      if (same) {
+        cached.proven_flush = g_flush_serial;
+      } else {
+        DropCachedCopy(cached);
+        cached.stable = 0;
+        cached.checked_frame = UINT64_MAX;
+        cached.dynamic = ++cached.drops >= kMaxCacheDrops;
+      }
+    }
+  } else if (cached.copy && CacheCheckDue(cached.checked_frame)) {
+    cached.checked_frame = g_stream_cache_frame;
+    g_stream_verifier.Submit(key, cached.hash);
+  }
+}
+
 bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
                  const u32 *shader_strides, const HostVertexLayout &layout, uint64_t layout_hash,
                  const Geometry &g, const GpuStreams &gpu_streams) {
@@ -3588,35 +3629,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     if (queued && src.stride) {
       cached = &g_stream_memo.Get(g_stream_cache, key, true)->second;
       cached->last_used = g_stream_cache_frame;
-      if (cached->copy && banjo::renut_gpu::ExactStreamsOn()) {
-        // banjo-nx (2026-10-17): banjo_renut_exact_streams. The copy's guest bytes hashed whole on its first use
-        // after each kick; changed, it is dropped and the stream converted below, as an uncached one.
-        if (cached->proven_flush != g_flush_serial &&
-            CardsProve(key.guest, size_t(key.count) * key.stride, cached->proven_flush, cached->hash)) {
-          cached->proven_flush = g_flush_serial;  // banjo-nx: banjo_renut_store_cards
-        } else if (cached->proven_flush != g_flush_serial &&
-                   SparseProves(cached->trust, key.guest, size_t(key.count) * key.stride, g_stream_cache_frame)) {
-          cached->proven_flush = g_flush_serial;  // ME2: me2_renut_sparse_checks
-        } else if (cached->proven_flush != g_flush_serial) {
-          const bool same = ExactHash(key.guest, size_t(key.count) * key.stride) == cached->hash;
-          SparseAfterFull(cached->trust, same, key.guest, size_t(key.count) * key.stride, g_stream_cache_frame);
-          g_card_diag[7] += same && cached->proven_flush != UINT64_MAX && banjo::renut_gpu::StoreCardsVerifyOn();
-          banjo::renut_gpu::CountExactCheck(uint64_t(key.count) * key.stride, !same,
-                                            cached->exact_frame == g_stream_cache_frame);
-          cached->exact_frame = g_stream_cache_frame;
-          if (same) {
-            cached->proven_flush = g_flush_serial;
-          } else {
-            DropCachedCopy(*cached);
-            cached->stable = 0;
-            cached->checked_frame = UINT64_MAX;
-            cached->dynamic = ++cached->drops >= kMaxCacheDrops;
-          }
-        }
-      } else if (cached->copy && CacheCheckDue(cached->checked_frame)) {
-        cached->checked_frame = g_stream_cache_frame;
-        g_stream_verifier.Submit(key, cached->hash);
-      }
+      ProveCachedStream(*cached, key);
       if (cached->copy) {
         if (dumped)
           RGPU_INFO("[streamdump] stream {}: bound the cached copy ({} bytes)", stream, cached->bytes);
@@ -5378,6 +5391,7 @@ struct DrawFastPathState {
   uint64_t shared_pushes = 0;  // g_shared_pushes after the last push of 'sc': the buffer's texture lines are its
   u32 primitive = 0;
   bool per_instance = false;
+  bool instanced = false;  // ME3 (me3_instancing): 'vs' is an instanced copy
   const ShaderRecord *vs = nullptr, *ps = nullptr;  // ps as drawn (none for a depth-only draw)
   uint64_t ps_hash = 0;                             // the draw's pixel shader (the final-pass check reads it)
   const u32 *vs_used = nullptr, *ps_used = nullptr;
@@ -5543,6 +5557,155 @@ bool RepeatDrawLocked(VideoState &s, const u8 *device_state, const DrawCall &cal
   return true;
 }
 
+// ME3 (2026-12-22, me3_instancing; backend/queued.cpp DrawFollowersLocked): copies of one mesh in one draw.
+namespace {
+// The registers a draw of n copies reads: c0-c3 and n matrices from kInstanceRegister (SummaryOf keeps them by address).
+const u32 *InstancedRegisters(u32 n) {
+  static const auto table = [] {
+    std::array<std::array<u32, 8>, kMaxMeshInstances + 1> t{};
+    for (u32 k = 0; k <= kMaxMeshInstances; ++k) {
+      t[k][0] = 0xFu;
+      for (u32 r = kInstanceRegister; r < kInstanceRegister + 4 * k; ++r)
+        t[k][r / 32] |= 1u << (r % 32);
+    }
+    return t;
+  }();
+  return table[std::min(n, kMaxMeshInstances)].data();
+}
+// me3_instancing_base: c0-c4 and kBaseInstanceRegisters registers a copy.
+const u32 *BaseInstancedRegisters(u32 n) {
+  static const auto table = [] {
+    std::array<std::array<u32, 8>, kMaxBaseInstances + 1> t{};
+    for (u32 k = 0; k <= kMaxBaseInstances; ++k) {
+      t[k][0] = 0x1Fu;
+      for (u32 r = kInstanceRegister; r < kInstanceRegister + kBaseInstanceRegisters * k; ++r)
+        t[k][r / 32] |= 1u << (r % 32);
+    }
+    return t;
+  }();
+  return table[std::min(n, kMaxBaseInstances)].data();
+}
+const u32 *InstancedRegisters(const DrawCall &call) {
+  return call.instance_buffer ? BaseInstancedRegisters(call.instances) : InstancedRegisters(call.instances);
+}
+constexpr u32 kPrepassCopyRegisters = 0xFFFF000Fu, kBaseCopyRegisters = 0xFFFF001Fu, kBaseDirectionCopy = 0x8000u;  // XenosRecomp main.cpp, MakeInstanced
+// The declaration a draw without one set fetches with, as DrawStateLocked takes it.
+const VertexDeclarationRecord *DrawDeclaration(const GuestDevice &device, ShaderRecord &vs, const u32 *&strides) {
+  strides = nullptr;
+  if (const u32 va = device.U32(d3d::kDeviceOffsetVertexDeclaration)) {
+    const VertexDeclarationRecord *d = FindRecord<VertexDeclarationRecord>(va, RecordKind::VertexDeclaration);
+    return d ? d : FindGuestDeclarationLocked(va);
+  }
+  if (vs.bound_declaration) {
+    strides = vs.bound_strides;
+    return vs.bound_declaration.get();
+  }
+  strides = vs.fetch_strides;
+  return ShaderFetchDeclarationLocked(vs);
+}
+// The shader's instanced copy, kept for good (a handful); nullptr: none. Requires State().mutex.
+ShaderRecord *InstancedShader(const ShaderRecord &vs) {
+  static std::unordered_map<uint64_t, std::unique_ptr<ShaderRecord>> copies;
+  const auto [it, made] = copies.try_emplace(vs.hash);
+  if (made) {
+    if (const ShaderCacheEntry *entry = FindInstancedEntry(vs.hash)) {
+      it->second = std::make_unique<ShaderRecord>();
+      it->second->hash = entry->hash;
+      it->second->entry = entry;
+    }
+  }
+  return it->second && it->second->entry ? it->second.get() : nullptr;
+}
+}  // namespace
+std::string DescribeDrawShadersLocked(const u8 *device_state, bool elements) {
+  const GuestDevice device(device_state);
+  const ShaderRecord *vs = FindShaderLocked(device.U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  const ShaderRecord *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  if (!elements)
+    return fmt::format("{:016X} {:016X}", vs ? vs->hash : 0, ps ? ps->hash : 0);
+  std::string out;
+  const u32 *strides = nullptr;
+  if (const VertexDeclarationRecord *d = vs ? DrawDeclaration(device, *const_cast<ShaderRecord *>(vs), strides) : nullptr)
+    for (const GuestVertexElement &e : d->elements)
+      out += fmt::format(" s{}+{} type {:X} usage {}.{};", u32(e.Stream), u32(e.Offset), u32(e.Type), u32(e.Usage),
+                         u32(e.UsageIndex));
+  return out;
+}
+bool InstancedShaderReadyLocked(const u8 *device_state) {
+  const ShaderRecord *vs =
+      FindShaderLocked(GuestDevice(device_state).U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  ShaderRecord *copy = vs ? InstancedShader(*vs) : nullptr;
+  return copy && copy->entry->floatConstants[0] == kPrepassCopyRegisters && GetHostShader(copy);
+}
+
+bool InstanceLightMaps::Open(const u8 *device_state, const DrawCall &call, u32 stream) {
+  if (!UsesVulkanBindings() || !banjo::renut_gpu::ExactStreamsOn())
+    return false;
+  const GuestDevice device(device_state);
+  ShaderRecord *vs = FindShaderLocked(device.U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  ShaderRecord *copy = vs ? InstancedShader(*vs) : nullptr;
+  if (!copy || (copy->entry->floatConstants[0] & ~kBaseDirectionCopy) != kBaseCopyRegisters || !GetHostShader(copy))
+    return false;
+  const VertexDeclarationRecord *declaration = DrawDeclaration(device, *vs, strides_);
+  if (!declaration || stream >= kMaxVertexStreams)
+    return false;
+  // The stream the shader's copy reads by itself (XenosRecomp main.cpp): TEXCOORD5 a BGRA word, TEXCOORD6 another or, for the
+  // kind with a direction, four floats.
+  const bool direction = (copy->entry->floatConstants[0] & kBaseDirectionCopy) != 0;
+  const HostVertexStream &hs = declaration->layout.streams[stream];
+  bool fits = hs.used && hs.host_stride == (direction ? 20u : 8u) && hs.elements.size() == 2;
+  for (const HostVertexElement &e : hs.elements)
+    fits = fits && e.usage == 5 && (e.usage_index == 5 || e.usage_index == 6) && e.host_offset == (e.usage_index - 5u) * 4 &&
+           e.host_format == (direction && e.usage_index == 6 ? plume::RenderFormat::R32G32B32A32_FLOAT
+                                                             : plume::RenderFormat::B8G8R8A8_UNORM);
+  if (!fits) {
+    static uint32_t logged = 0;
+    if (LogLimited(logged, 8)) {
+      std::string text;
+      for (const HostVertexElement &e : hs.elements)
+        text += fmt::format(" usage {}.{} at {} format {} conversion {};", e.usage, e.usage_index, e.host_offset,
+                            u32(e.host_format), u32(e.conversion));
+      RGPU_WARN("[instancing] vs {:016X} stream {}: not the light map the shader's copy reads (stride {}:{})", vs->hash,
+                stream, hs.host_stride, text);
+    }
+    return false;
+  }
+  Geometry geometry;
+  if (!PrepareGeometry(device, call, geometry) || geometry.per_instance)
+    return false;
+  vs_ = vs;
+  declaration_ = declaration;
+  stream_ = stream;
+  first_vertex_ = geometry.first_vertex;
+  vertex_range_ = geometry.vertex_range;
+  return true;
+}
+
+// The key and the checks are BindStreams' own. A copy without a host copy yet is drawn by itself, which makes it one.
+bool InstanceLightMaps::Find(const u8 *device_state, const DrawCall &call, InstanceLightMap &out) {
+  const GuestDevice device(device_state);
+  const auto &declaration = *static_cast<const VertexDeclarationRecord *>(declaration_);
+  const StreamSource src =
+      GetStreamSource(device, call, *static_cast<const ShaderRecord *>(vs_), strides_, stream_);
+  // All of the range, or the shader would read past the copy's end.
+  if (!src.data || !src.stride || uint64_t(first_vertex_) + vertex_range_ > src.vertex_count)
+    return false;
+  const StreamKey key{src.data + size_t(first_vertex_) * src.stride, declaration.layout_hash, stream_, src.stride,
+                      vertex_range_, src.endian};
+  auto *entry = g_stream_memo.Get(g_stream_cache, key, false);
+  if (!entry || !entry->second.copy)
+    return false;
+  CachedStream &cached = entry->second;
+  cached.last_used = g_stream_cache_frame;
+  ProveCachedStream(cached, key);
+  if (!cached.copy || (cached.copy.offset & 255u))
+    return false;
+  out.buffer = cached.copy.buffer;
+  out.buffer_bytes = g_copy_pool.ChunkBytes(cached.copy);
+  out.block = u32(cached.copy.offset >> 8);
+  return true;
+}
+
 #if defined(PLUME_DEKO3D)
 namespace {
 // Whether no diagnostic that reads every draw in full is on (once).
@@ -5598,13 +5761,16 @@ bool FastPathDrawLocked(VideoState &s, const GuestDevice &device, const u8 *devi
   Geometry geometry;
   if (!PrepareGeometry(device, call, geometry) || geometry.per_instance != f.per_instance)
     return false;
+  if (call.instances)
+    geometry.instance_count = call.instances;
   plume::RenderCommandList *cmd = s.command_list;
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
   const FloatConstants ps_constants = DrawFloatConstants(device_state, replay, true);
   const bool vs_dirty = !replay || !replay->vs_dirty || *replay->vs_dirty != 0;
   const bool ps_dirty = !replay || !replay->ps_dirty || *replay->ps_dirty != 0;
   if (vs_dirty)
-    PushFloatConstants(cmd, vs_constants, f.vs_used, g_bound.pushed_vs, f.vs->entry, g_pushed_buffers.address);
+    PushFloatConstants(cmd, vs_constants, call.instances ? InstancedRegisters(call) : f.vs_used, g_bound.pushed_vs,
+                       f.vs->entry, g_pushed_buffers.address);
   if (ps_dirty)
     PushFloatConstants(cmd, ps_constants, f.ps_used, g_bound.pushed_ps, f.ps ? f.ps->entry : nullptr,
                        g_pushed_buffers.address + kPushedFloatStride);
@@ -5825,7 +5991,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   static const bool repeat_on = REXCVAR_GET(me2_renut_repeat_draws);
   if (repeat_on) {
-    if (RepeatDrawLocked(s, device_state, call))
+    if (!call.instances && RepeatDrawLocked(s, device_state, call))
       return true;
     g_repeat.valid = false;  // made again below when this draw can be repeated
   }
@@ -5840,6 +6006,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const ChainHint &fp_chain = g_chain_hint;
     if (fastpath_on && fp_chain.seq && fp_chain.seq == g_fastpath.seq + 1 && !call.tessellation &&
         call.primitive == g_fastpath.primitive && call.primitive != kPointList &&
+        (call.instances != 0) == g_fastpath.instanced && !call.instance_buffer &&
         (fp_chain.changed[0] & ~kFastAllowed0) == 0 && (fp_chain.changed[1] & ~kFastAllowed1) == 0 &&
         !AnyPendingExports() && !UiPendingLocked() && FastPathBytesSame(device_state)) {
       if (FastPathDrawLocked(s, device, device_state, call, replay))
@@ -5893,6 +6060,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   } else {
     declaration = &NoDeclaration();
   }
+  if (call.instances && vs)
+    vs = InstancedShader(*vs);  // ME3 (me3_instancing)
   // banjo-nx (2026-10-19, render-thread proposal 16): the records this draw reads next, fetched while the code between
   // runs (the shader entries' first lines, the declaration): first touches were most of the draw's sampled loads.
   if (vs && vs->entry) {
@@ -6284,6 +6453,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // it in PrepareGeometry); the guest's r0.x is the vertex index itself.
   if (!call.tessellation)
     sc.tessellation[3] = geometry.first_vertex;
+  if (call.instances)
+    geometry.instance_count = call.instances;
   GpuStreams gpu_streams;
   if (!ConvertExportedStreamsLocked(s, device, call, *vs, shader_strides, *declaration, geometry,
                                     gpu_streams)) {
@@ -6300,6 +6471,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     g_dump_fetch = want && vs->hash == want;
   }
   UploadAllocation fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
+  if (call.instance_buffer)
+    sc.vertex_fetch_data = call.instance_buffer->getDeviceAddress();
   if (g_dump_fetch) {
     static uint32_t logged = 0;
     if (logged++ < 24)
@@ -6317,7 +6490,13 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // 0 instead of this draw's new allocation, so the shared constants' line with them does not change at every draw,
   // and no binding is made.
   static const bool fetch_data_unread = REXCVAR_GET(sa2_renut_fetch_data_unread);
-  if (IsDeko3D() && fetch_mask == 0 && fetch_data_unread) {
+  if (IsDeko3D() && call.instance_buffer) {
+    // ME3 (me3_instancing_base): the pool's buffer from its start, for the copies' baked light.
+    banjo::renut_gpu::record::Deko3DBindFetchData(s.command_list, call.instance_buffer->getDeviceAddress(),
+                                                  call.instance_buffer_bytes);
+    sc.vertex_fetch_data = 0;
+    sc.vertex_fetch_bytes = 0;
+  } else if (IsDeko3D() && fetch_mask == 0 && fetch_data_unread) {
     sc.vertex_fetch_data = 0;
     sc.vertex_fetch_bytes = 0;
   } else if (IsDeko3D() && sc.vertex_fetch_data) {
@@ -6341,7 +6520,9 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #endif
   static constexpr u32 kAllRegisters[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
   static constexpr u32 kNoRegisters[8] = {};
-  const u32 *vs_used = vs->entry ? vs->entry->floatConstants : kAllRegisters;
+  const u32 *vs_used = call.instances ? InstancedRegisters(call)
+                       : vs->entry    ? vs->entry->floatConstants
+                                      : kAllRegisters;
   const u32 *ps_used = !ps ? kNoRegisters : ps->entry ? ps->entry->floatConstants : kAllRegisters;
   // banjo-nx (2026-10-19, banjo_deko3d_push_constants): pushed, except for draws point_sprite_gs expands (it reads
   // SharedConstants through its address).
@@ -6739,7 +6920,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       targets.depth->stencil_used = true;  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
   }
   // ME2 (2026-10-28, me2_renut_repeat_draws): what a repeat of this draw keeps bound.
-  if (repeat_on && chain.seq && !export_count && !call.tessellation && call.primitive != kPointList &&
+  if (repeat_on && chain.seq && !call.instances && !export_count && !call.tessellation && call.primitive != kPointList &&
       fetch_mask == 0 && !geometry.per_instance && repeat_fetch_ok &&
       banjo::renut_gpu::FurShellEvery() <= 1 && banjo::renut_gpu::PortraitFurShellEvery() <= 1 &&
       g_bound.generation == s.list_generation && g_bound.pipeline == pipeline) {
@@ -6791,7 +6972,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
 #if defined(PLUME_DEKO3D)
   // ME2 (me2_renut_draw_fastpath): what a chain draw with only new geometry keeps from this one.
   if (fastpath_on && chain.seq && !call.tessellation && call.primitive != kPointList && !export_count &&
-      fetch_mask == 0 && pushed && g_bound.generation == s.list_generation && g_bound.pipeline == pipeline &&
+      fetch_mask == 0 && !call.instance_buffer && pushed && g_bound.generation == s.list_generation && g_bound.pipeline == pipeline &&
       g_bound.framebuffer && g_bound.layout && g_bound.viewport_set && g_bound.shared_words_set &&
       g_bound.pushed_shared_valid && !(targets.depth && targets.depth->handed)) {
     DrawFastPathState &f = g_fastpath;
@@ -6804,6 +6985,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     f.shared_pushes = g_shared_pushes;
     f.primitive = call.primitive;
     f.per_instance = geometry.per_instance;
+    f.instanced = call.instances != 0;
     f.vs = vs;
     f.ps = ps;
     f.ps_hash = draw_ps_hash;
@@ -8162,6 +8344,8 @@ std::shared_ptr<const OcclusionDepthGrid> OcclusionDepthLatest() {
   std::lock_guard<std::mutex> lock(g_occlusion_depth_publish);
   return g_occlusion_depth_latest;
 }
+
+uint64_t OcclusionDepthCaptures() { return g_occlusion_depth_captures.load(std::memory_order_relaxed); }
 
 void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *source_rect,
                         u32 dest_texture_va, const d3d::TextureFetchConstant *dest_format,

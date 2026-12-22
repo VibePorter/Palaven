@@ -3,6 +3,7 @@ import argparse
 from pathlib import Path
 
 HEADER = '#include "me3_src/me3_hotloops.h"\n'
+LIGHTS = '#include "me3_src/me3_light_lists.h"\n'
 GUARD = '#if defined(__SWITCH__) && defined(__aarch64__)'
 RULES = {
     '82F684D8': [
@@ -27,7 +28,14 @@ RULES = {
 \t\t}
 \t}'''),
         ('// lwz r24,0(r22)\n\tr24.u64 = REX_LOAD_D_U32(r22.u32, 0);',
-         '\tif (banjo::renut_gpu::Me3HeadHintOn()) REX_PREFETCH(r24.u32 + 128u, 0);')]
+         '\tif (banjo::renut_gpu::Me3HeadHintOn()) REX_PREFETCH(r24.u32 + 128u, 0);'),
+        # ME3 (2026-12-22): me3_light_lists.h, the light list walk 82A0DEB4..82A0E11C
+        ('// lwz r25,128(r24)\n\tr25.u64 = REX_LOAD_D_U32(r24.u32, 128);',
+         '\tif (r25.u32) r25.u64 = me3::LightFirst(base, r24.u32, r25.u32);'),
+        ('// lwz r25,52(r25)\n\tr25.u64 = REX_LOAD_D_U32(r25.u32, 52);',
+         '\tr25.u64 = me3::LightNext(base, r25.u32);'),
+        ('// rlwimi r28,r11,27,4,4\n\tr28.u64 = ((uint32_t)(ctx.r11.u32 << 27) & 0x8000000u) | (r28.u64 & 0xFFFFFFFFF7FFFFFF);',
+         '\tme3::LightCheck(base, r25.u32, ctx.r10.u32);')]
 }
 
 def transform(text, addr):
@@ -39,13 +47,16 @@ def transform(text, addr):
     for anchor, code in RULES[addr]:
         if body.count(anchor) != 1:
             raise ValueError(f'TU6 {addr}: generated shape changed at {anchor}')
-        if '0x82a0d444' in anchor:
+        if '0x82a0d444' in anchor or 'me3::Light' in code:
             new = f'{anchor}\n{code}'  # both PC verification and Switch
         else:
             new = f'{anchor}\n{GUARD}\n{code}\n#endif'
         if new not in body:
             body = body.replace(anchor, new)
-    return ('' if HEADER in text else HEADER) + text[:start] + body + text[end:]
+    head = '' if HEADER in text else HEADER
+    if 'me3::Light' in body and LIGHTS not in text:
+        head += LIGHTS
+    return head + text[:start] + body + text[end:]
 
 def main():
     parser = argparse.ArgumentParser()
