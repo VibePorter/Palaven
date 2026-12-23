@@ -35,9 +35,9 @@ Palaven is the *Mass Effect 3* sibling of [Lazarus](https://github.com/VibePorte
   title) and replays them through [plume](https://github.com/renderbag/plume): deko3d on the Switch, Vulkan on PC.
   The ~70,900 shaders of the game, its update and DLC are converted ahead of time (Xenos microcode → SPIR-V → GLSL →
   DKSH).
-- **ME3-specific work:** TU6 addresses throughout (TU6 is a full relink), Umbra occlusion answers (GPU queries and a
-  guarded CPU rasteriser), static meshes drawn in groups, native versions of hot render-thread functions, DLC mounted
-  in place, ME2 character import, Switch button glyphs and gyro aiming.
+- **ME3-specific work:** TU6 addresses throughout (TU6 is a full relink), a visibility search and a static mesh renderer
+  of its own, particles updated on two cores, native versions of hot game code (render thread, scripts, the Wwise sound
+  engine), DLC mounted in place, ME2 character import, Switch button glyphs and gyro aiming.
 
 The game is ME3 at **TU6 (v0.0.6.14)**, XDK 2.0.20764, image base `0x82000000`. Packages use XMem LZX compression.
 
@@ -47,19 +47,28 @@ The game is ME3 at **TU6 (v0.0.6.14)**, XDK 2.0.20764, image base `0x82000000`. 
 > Work in progress. There is no download and no supported install path yet: you build it yourself.
 > The PC build is the logic-check target; Switch builds run on hardware and in Ryujinx. Expect rough edges.
 
-**Speed is the open problem.** The game targets 30 fps; busy scenes on the console are still below that. The limit is
-usually the game's own render thread (one CPU core), so most of the current work makes that thread do less. Measured
-on one demanding spot, standing still in the Earth prologue (handheld, December 2026):
+**Speed is still the main open problem, but it is much better.** The game targets 30 fps. A demanding test spot in the Earth
+prologue now runs above that; big fights still dip below it. Measured in December 2026 on a handheld console (CPU 1020,
+GPU 460.8, memory 1600 MHz, 4 cores) with the 3D scene at **640x360**, upscaled to 720p, and motion
+blur off; a higher scene resolution needs more GPU time:
 
-| Build | fps there | What was added |
+| Build | Standing still in the Earth prologue | What was added |
 | :--- | :--- | :--- |
-| B81 with its new parts off | 20.5 | |
-| B81 | 22.8 | hidden objects skipped (Umbra), static meshes drawn in groups, the game's second anti-aliasing pass off |
-| B82 | ~25.1 | hidden objects skipped for more kinds of tests (the one clear gain), cheaper draw calls |
-| B83 | ~25.8 | native mesh and material setters and Umbra test boxes: about 1 ms a frame together |
+| B81 with its new parts off | 20.5 fps | |
+| B83 | ~25.8 | hidden objects skipped (Umbra), static meshes drawn in groups, native setters |
+| B85 | 32.1 | our own visibility search instead of Umbra, our own renderer for static meshes, particles on two cores |
+| B87 | 38.0 (slightly lighter view; 26.2 with the new parts off) | the game no longer waits for the GPU's occlusion answers |
 
-These parts are off by default until they are proven: [the experimental settings](docs/configuration.md#experimental-performance)
-lists them. What else does not work yet is in [Known issues](docs/known-issues.md).
+| Build | In a big fight | What was added |
+| :--- | :--- | :--- |
+| B88 with its new parts off | 27.7 fps | |
+| B88 | 31.3 (a quarter of the measured stretches still under 30) | cheaper scripts, animation and particle checks |
+
+B89 adds the sound engine's hot loops in native code: its thread needs 23-24 % less CPU time (about 12 % of a core in that
+fight), but the gain in fps is too small to tell from the noise.
+
+These parts are **off by default** until they are proven. To get the speeds above, paste
+[this block of settings](docs/configuration.md#all-of-it-to-paste) into `me3.toml`. What else does not work yet is in [Known issues](docs/known-issues.md).
 
 ## ⚡ Highlights
 
@@ -68,8 +77,11 @@ lists them. What else does not work yet is in [Known issues](docs/known-issues.m
 | | Feature | What it does |
 | :---: | :--- | :--- |
 | 🎨 | **Native deko3d renderer** | The game's Direct3D calls drawn by deko3d: no GPU emulation, no Vulkan driver in the NRO |
-| 👁️ | **Umbra occlusion answers** | Objects behind walls are skipped (experimental, off by default): the biggest single speed gain so far |
-| 🔥 | **Hot natives + PGO** | C++ versions of hot guest functions, static meshes drawn in groups, profile-guided builds |
+| 👁️ | **Own visibility search** | Objects behind walls are skipped by the port's own search instead of the game's Umbra library (experimental, off by default) |
+| 🧱 | **Own static mesh renderer** | Depth, main colour and sunlight passes of the static world drawn by native code, prepared on a second core (experimental, off by default) |
+| 🔥 | **Hot natives + PGO** | C++ versions of hot game code (render thread, scripts, particles, sound), profile-guided builds |
+| 🧵 | **More cores used** | Static mesh lists and particles prepared beside the game's own threads (experimental, off by default) |
+| 🌊 | **Fewer hitches** | New textures uploaded over several frames, compiled shaders kept in RAM, pipelines built ahead |
 | 🎮 | **Switch button glyphs** | Xbox button icons and prompts replaced, including the conversation interrupts (LT/RT → ZL/ZR) |
 | 🎯 | **Gyro aiming** | Hold ZL and aim with motion; option rows in *Options → Controller* |
 | 📳 | **Rumble** | The game's vibration on the Switch controllers |
@@ -100,6 +112,8 @@ Problems found in logs, RenderDoc captures and reports from play.
 | 🎬 | 3-second freezes at relay and other movies | Movie frames were held back as empty frames | they are shown |
 | 📦 | Shaders missing from DLC and update files | Xbox LZX has no padding byte after odd uncompressed blocks; the standard decoder expects one | the shader scanner reads all of them |
 | 🧬 | Imported Shepard's name shown as squares | ME3 reads the imported first name with its bytes swapped | corrected during the import |
+| 🪨 | Flickering rocks in London (PC) | Meshes with one colour for all their vertices lost it | the colour is kept |
+| ⬛ | Black screen at start, now and then | The console refused a memory mapping and the renderer retried for ever | the block is mapped in pieces (not seen again since, so not proven) |
 | 💬 | Paragon interrupt prompt hard to see | The conversation wheel tints it to one flat colour | bright letters on a blue glow |
 
 </div>
@@ -138,6 +152,8 @@ sdmc:/switch/me3-nx/
   ├── me3.toml                       ← your settings
   ├── deko3d_glsl.bin                ← the game's shaders (from your game)
   ├── deko3d_shaders.bin (+ .idx)    ← precompiled shader variants (from your game)
+  ├── deko3d_shaders.pack            ← (optional) the same variants, kept in RAM: fewer stalls
+  ├── pipeline_seed.bin              ← (optional) pipelines to build ahead
   ├── game_root/                     ← your game: both discs merged, TU6's default.xexp
   ├── update/                        ← the rest of TU6
   ├── dlc/                           ← your DLC packages
@@ -176,17 +192,17 @@ SHADER_CACHE_CPP=... GLSL_DIR=... DKSH_DIR=... bash tools/nx/build_switch.sh syn
 ```
 
 The Switch deliverable is one folder, `switch/me3-nx/`: `me3.nro`, `me3.toml`, `deko3d_glsl.bin`,
-`deko3d_shaders.bin` and its `.idx`.
+`deko3d_shaders.bin` and its `.idx`, plus the optional `deko3d_shaders.pack` and `pipeline_seed.bin`.
 
 ## 📂 Layout
 
 | Path | Contents |
 | :--- | :--- |
-| `app/me3_src/` | ME3-only game hooks (D3D, occlusion, mesh grouping, native render-thread functions, menus, ME2 import) |
+| `app/me3_src/` | ME3-only game hooks (D3D, visibility, static mesh renderer, particles, scripts, sound, menus, ME2 import) |
 | `app/me2_src/` | shared app code inherited from ME2 (`me2_main.cpp` holds the built-in config defaults for both games) |
 | `app/overrides.toml`, `perf_overrides.toml` | ME3 codegen inputs |
 | `sdk/` | ReXGlue SDK: recompiler, runtime, kernel (BSD-3-Clause) |
-| `tools/`, `tools/me3/` | build, RE and porting scripts; `tools/me3/smoke/` = automatic PC test runs |
+| `tools/`, `tools/me3/` | build, RE and porting scripts; `tools/me3/smoke/` = automatic PC test runs, `tools/me3/renderdoc_*.ps1` = play under RenderDoc |
 | `shaders/`, `config/`, `forwarder/`, `patches/` | shader code, profiles, HOME-menu forwarder, upstream patches |
 
 ## 🎮 Controls
@@ -248,8 +264,9 @@ hidden ([docs/configuration.md](docs/configuration.md)).
 <details>
 <summary><b>Is it full speed?</b></summary>
 
-Not everywhere: see [Status](#-status). Quieter places run at or near 30 fps, busy ones do not yet. A higher CPU clock
-helps partly, GPU and memory clocks hardly.
+Not everywhere: see [Status](#-status). With [the experimental settings](docs/configuration.md#all-of-it-to-paste) on and
+the 3D scene at 360p, the Earth prologue holds 30 fps most of the time, but big fights can still drop to the mid
+twenties; other missions are not measured with the newest builds yet. Without them, busy places stay well below 30.
 </details>
 
 <details>
@@ -268,11 +285,16 @@ Ryujinx is for testing and debugging; the console is the target. It needs a few 
 | Ryujinx crashes at start | the Ryujinx lines are missing from its `me3.toml` ([install.md](docs/install.md#ryujinx)) |
 | Doors or objects missing in Ryujinx | `me3_occlusion_queries = false` there, and the Umbra settings off |
 | Short stalls when something new appears | `deko3d_shaders.bin` or its `.idx` is missing, old or only the small default one ([building.md](docs/building.md#6-the-switch-nro-wsl)) |
+| Low frame rate in busy places | the [experimental settings](docs/configuration.md#all-of-it-to-paste) are off by default; the 3D scene height (`sa2_render_height_handheld`, `360` in our tests) |
+| An object missing for a moment | a side effect of the experimental visibility settings: try `me3_occlusion_no_wait = false`, then `me3_own_visibility = false` |
+| Missions, triggers or conversations stuck | try `me3_script_native = 0`, and please report it |
+| Things appear late behind doors or on turns | the four [popping settings](docs/configuration.md#experimental-performance) (`me3_own_visibility_doors` and the ones next to it) |
+| Crackling or wrong sound | try `me3_sound_native = 0` |
 | Anything else | [known issues](docs/known-issues.md), then [what to attach to a report](docs/debugging.md#before-reporting-an-issue) |
 
 ## 🧭 What is next
 
-- **Speed:** less work for the game's render thread, until the busy places hold 30 fps.
+- **Speed:** less work for the game thread and the sound engine, until big fights hold 30 fps too.
 - **Freezes** of several seconds: find the cause.
 - **Story blockers** reported by a tester, such as the last run in London ([known issues](docs/known-issues.md#game)).
 - **Settings profiles** made for ME3, and a build from a fresh clone, step by step.
@@ -291,6 +313,9 @@ Dates are 2026.
 - **20 Dec:** the port becomes public as **Palaven**.
 - **22 Dec:** the game's render thread in the cross-hairs: Umbra answers and mesh groups take the test spot in the Earth
   prologue from 20.5 to about 26 fps.
+- **23 Dec:** our own visibility search and static mesh renderer, work moved to other cores, native scripts and sound
+  loops: the same spot reaches 38 fps, a big fight 31. The black squares on the bushes in Shepard's dream are fixed, and
+  less pops in behind doors and on turns.
 
 ## 📚 Documentation
 

@@ -82,6 +82,12 @@ REXCVAR_DEFINE_BOOL(lp3_dksh_store_unlocked, true, "Banjo/Enhancements",
                     "every cache lookup takes (the render thread waited for the card). The same records. false: as "
                     "before. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ME3 (2026-12-23): see DkshPack.
+REXCVAR_DEFINE_BOOL(me3_dksh_ram, false, "ME3/Renderer",
+                    "deko3d: the compiled shaders are kept packed in RAM (deko3d_shaders.pack beside the NRO, ~145 MB, "
+                    "read at the start) instead of read from the SD card when a pipeline first needs them. The same "
+                    "shaders. Without the file, or for a shader it lacks: the card, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Ultimate base port 228 (banjo-nx, 2026-11-01; plume's Deko3DGlslSource says why).
 REXCVAR_DEFINE_BOOL(banjo_deko3d_glsl_on_demand, true, "Banjo/Renut",
                     "deko3d: a shader's GLSL is unpacked from the package again when a new variant needs it instead "
@@ -336,6 +342,144 @@ uint64_t Fnv1a64(const void *data, size_t size) {  // plume_deko3d.cpp's fnv1a64
     h *= 0x100000001b3ull;
   }
   return h;
+}
+
+// ---- ME3 (2026-12-23, me3_dksh_ram): the DKSH cache packed in RAM (tools/deko3d_cache_pack.py has the format)
+// Console B83, one hour of play: 1,541 pipelines built on the render thread at ~3 ms each (118 in one 10 s window),
+// with 2,398 card reads of ~4.8 ms for shaders of ~4 KB, behind one lock (the console opens the cache once only). The
+// records pack 4.5:1 against a shared dictionary, so all of them fit in RAM. The pack is read once by a thread of its
+// own and never changes after 'ready': lookups take no lock. Whatever it lacks comes from the card as before.
+struct PackHeader {
+  char magic[4];
+  uint32_t version;
+  char tag[16];
+  uint32_t count, dictSize;
+  uint64_t fileSize;
+};
+struct PackEntry {
+  uint64_t key, offset;
+  uint32_t compressedSize, size;
+};
+static_assert(sizeof(PackHeader) == 40 && sizeof(PackEntry) == 24);
+struct DkshPack {
+  uint8_t *bytes = nullptr;  // the whole file, for the process's life
+  const PackEntry *entries = nullptr;
+  uint32_t count = 0;
+  ZSTD_DDict *dict = nullptr;
+  std::atomic<bool> ready{false};
+  std::atomic<bool> loading{false};
+  std::atomic<uint64_t> hits{0}, hit_ns{0}, hit_max_ns{0}, misses{0}, failed{0};
+};
+DkshPack g_pack;
+
+bool ReadDkshPack(DkshPack &p, const std::string &path) {
+  const auto t0 = std::chrono::steady_clock::now();
+  FILE *f = std::fopen(path.c_str(), "rb");
+  if (!f) {
+    REXLOG_INFO("[deko3d] shader pack {}: not there; compiled shaders are read from the card", path);
+    return false;
+  }
+  PackHeader h{};
+  std::fseek(f, 0, SEEK_END);
+  const long length = std::ftell(f);
+  std::fseek(f, 0, SEEK_SET);
+  bool ok = std::fread(&h, sizeof(h), 1, f) == 1 && std::memcmp(h.magic, "BDKP", 4) == 0 && h.version == 1 &&
+            std::memcmp(h.tag, kCacheTag, sizeof(kCacheTag)) == 0 && length > 0 && h.fileSize == uint64_t(length) &&
+            h.count && sizeof(h) + uint64_t(h.count) * sizeof(PackEntry) + h.dictSize <= h.fileSize;
+  const char *why = ok ? "" : "not a pack of this build's shaders, or cut short";
+  uint8_t *bytes = ok ? static_cast<uint8_t *>(std::malloc(size_t(h.fileSize))) : nullptr;
+  if (ok && !bytes) {
+    ok = false;
+    why = "no memory for it";
+  }
+  if (ok) {
+    std::memcpy(bytes, &h, sizeof(h));
+    for (size_t at = sizeof(h); ok && at < size_t(h.fileSize);) {
+      const size_t n = std::min<size_t>(size_t(h.fileSize) - at, 4u << 20);
+      ok = std::fread(bytes + at, 1, n, f) == n;
+      at += n;
+    }
+    if (!ok)
+      why = "could not be read whole";
+  }
+  std::fclose(f);
+  if (ok) {
+    p.entries = reinterpret_cast<const PackEntry *>(bytes + sizeof(h));
+    p.count = h.count;
+    const uint64_t data = sizeof(h) + uint64_t(h.count) * sizeof(PackEntry) + h.dictSize;
+    for (uint32_t i = 0; ok && i < h.count; ++i) {
+      const PackEntry &e = p.entries[i];
+      ok = e.offset >= data && e.offset <= h.fileSize && e.compressedSize <= h.fileSize - e.offset && e.size >= 64 &&
+           e.size <= (16u << 20) && (!i || p.entries[i - 1].key < e.key);
+    }
+    if (!ok)
+      why = "an entry out of bounds or out of order";
+  }
+  if (ok) {
+    p.dict = ZSTD_createDDict(bytes + sizeof(h) + size_t(h.count) * sizeof(PackEntry), h.dictSize);
+    ok = p.dict != nullptr;
+    if (!ok)
+      why = "its dictionary was refused";
+  }
+  if (!ok) {
+    std::free(bytes);
+    p.entries = nullptr;
+    p.count = 0;
+    REXLOG_WARN("[deko3d] shader pack {}: {}; compiled shaders are read from the card", path, why);
+    return false;
+  }
+  p.bytes = bytes;
+  REXLOG_INFO("[deko3d] shader pack {}: {} compiled shaders in RAM, {:.1f} MB read in {:.0f} ms (me3_dksh_ram)", path,
+              h.count, double(h.fileSize) / 1e6,
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  return true;
+}
+
+void DkshPackMain() {
+  ::banjo::renut_gpu::OnBackgroundThreadStart("shader pack");
+  DkshPack &p = g_pack;
+  if (ReadDkshPack(p, NextToExecutable("deko3d_shaders.pack").string()))
+    p.ready.store(true, std::memory_order_release);
+  p.loading.store(false, std::memory_order_release);
+  // Not returned from: a thread that ends must be joined on libnx, and this one costs only its stack.
+  for (;;)
+    std::this_thread::sleep_for(std::chrono::hours(1));
+}
+
+bool PackLookup(uint64_t key, std::vector<uint8_t> &dksh) {
+  DkshPack &p = g_pack;
+  if (!p.ready.load(std::memory_order_acquire))
+    return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  const PackEntry *end = p.entries + p.count;
+  const PackEntry *e =
+      std::lower_bound(p.entries, end, key, [](const PackEntry &a, uint64_t k) { return a.key < k; });
+  if (e == end || e->key != key) {
+    p.misses.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  thread_local ZSTD_DCtx *ctx = nullptr;  // kept: the callers are a few threads that live as long as the game
+  if (!ctx && !(ctx = ZSTD_createDCtx()))
+    return false;
+  dksh.resize(e->size);
+  const size_t n = ZSTD_decompress_usingDDict(ctx, dksh.data(), dksh.size(), p.bytes + e->offset, e->compressedSize, p.dict);
+  uint32_t magic = 0;
+  if (!ZSTD_isError(n) && n == e->size)
+    std::memcpy(&magic, dksh.data(), sizeof(magic));
+  if (magic != kDkshMagic) {
+    if (p.failed.fetch_add(1, std::memory_order_relaxed) < 8)
+      REXLOG_WARN("[deko3d] shader pack: {:016X} does not unpack ({}); read from the card", key,
+                  ZSTD_isError(n) ? ZSTD_getErrorName(n) : "wrong data");
+    return false;
+  }
+  const uint64_t ns = uint64_t(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+  p.hits.fetch_add(1, std::memory_order_relaxed);
+  p.hit_ns.fetch_add(ns, std::memory_order_relaxed);
+  uint64_t cur = p.hit_max_ns.load(std::memory_order_relaxed);
+  while (ns > cur && !p.hit_max_ns.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {
+  }
+  return true;
 }
 
 // me2-nx-deko (2026-10-28): the DKSH cache's record index beside it (<cache>.idx): "BDKI", version 1, the cache's
@@ -638,8 +782,15 @@ void InstallShaderCache() {
   plume::Deko3DSetBreadcrumbsExact(REXCVAR_GET(me2_gpu_breadcrumbs_exact));
   plume::g_deko3dArenaQuarantineMs.store(uint32_t(REXCVAR_GET(me2_deko3d_arena_quarantine_ms)), std::memory_order_relaxed);
   LoadCache();
+  // ME3 (2026-12-23): the pack is of the default compiler flags' cache (as LoadCache's file name).
+  if (REXCVAR_GET(me3_dksh_ram) && Deko3DUamFlags() == 1471u) {
+    g_pack.loading.store(true, std::memory_order_release);
+    ::banjo::renut_gpu::StartLongLivedThread(&DkshPackMain, 128 * 1024);
+  }
   plume::SetDeko3DShaderCache(
       [](uint64_t key, std::vector<uint8_t> &dksh) {
+        if (PackLookup(key, dksh))  // ME3 (2026-12-23, me3_dksh_ram): from RAM, no lock
+          return true;
         DkshCache &c = g_cache;
         const auto t_lock = std::chrono::steady_clock::now();
         std::unique_lock<std::mutex> lock(c.mutex);
@@ -821,8 +972,13 @@ std::string DkshReadReport() {
   const uint64_t reads = take(g_dksh_reads), read_ns = take(g_dksh_read_ns), lock_ns = take(g_dksh_lock_ns),
                  max_ns = take(g_dksh_max_ns);
   const uint64_t block_hits = take(g_dksh_block_hits);
-  return fmt::format("DKSH cache: {} reads from the card ({:.1f} ms, slowest {:.1f} ms), {:.1f} ms waiting for its "
+  const uint64_t pack_hits = take(g_pack.hits), pack_ns = take(g_pack.hit_ns), pack_max = take(g_pack.hit_max_ns),
+                 pack_misses = take(g_pack.misses);
+  return fmt::format("DKSH pack in RAM ({}): {} unpacked ({:.1f} ms, slowest {:.2f} ms), {} not in it; "
+                     "DKSH cache: {} reads from the card ({:.1f} ms, slowest {:.1f} ms), {:.1f} ms waiting for its "
                      "lock, {} from the startup preparation's read-ahead; {} syncs of new records (slowest {:.1f} ms)",
+                     g_pack.ready.load(std::memory_order_acquire) ? "ready" : "no", pack_hits, double(pack_ns) / 1e6,
+                     double(pack_max) / 1e6, pack_misses,
                      reads, double(read_ns) / 1e6, double(max_ns) / 1e6, double(lock_ns) / 1e6, block_hits,
                      g_cache.syncs.load(), double(g_cache.sync_max_ns.load()) / 1e6);
 }
@@ -893,10 +1049,16 @@ bool PrewarmGameShaders(plume::RenderDevice *device, const std::function<void(co
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_order).count();
   REXLOG_INFO("[deko3d] startup preparation: {} shaders ordered by their record in the cache in {:.0f} ms ({} have one)",
               order.size(), order_ms, with_record);
-  FILE *ahead = g_dksh_shared_handle.load(std::memory_order_relaxed) ? nullptr : std::fopen(g_cache.path.c_str(), "rb");
+  // ME3 (2026-12-23, me3_dksh_ram): the pack, still being read while the keys were worked out, answers the lookups; no
+  // read-ahead of the cache then.
+  while (g_pack.loading.load(std::memory_order_acquire) && !g_prewarm_cancel.load(std::memory_order_acquire))
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  const bool packed = g_pack.ready.load(std::memory_order_acquire);
+  FILE *ahead = packed || g_dksh_shared_handle.load(std::memory_order_relaxed) ? nullptr
+                                                                              : std::fopen(g_cache.path.c_str(), "rb");
   // me2-nx-deko (2026-11-12): no second handle on the console (the file is open for writing): the blocks are read
   // through the cache's own handle, under its lock in 512 KB pieces (a lookup waits for one piece at most).
-  if (!ahead && !g_dksh_shared_handle.exchange(true))
+  if (!packed && !ahead && !g_dksh_shared_handle.exchange(true))
     REXLOG_WARN("[deko3d] DKSH cache {}: a second handle could not be opened (errno {}); the read-ahead goes through "
                 "the cache's own handle",
                 g_cache.path, errno);
@@ -927,7 +1089,7 @@ bool PrewarmGameShaders(plume::RenderDevice *device, const std::function<void(co
     if (g_prewarm_cancel.load(std::memory_order_acquire))
       break;
     PrefetchBlock &b = t_prefetch;
-    if (at != LONG_MAX && at < cache_end &&
+    if (!packed && at != LONG_MAX && at < cache_end &&
         (b.data.empty() || at < b.begin || at + (64l << 10) > b.begin + long(b.data.size()))) {
       // A record of up to 64 KB from 'at' fits the block; a larger one is read alone by the lookup.
       const auto t0 = std::chrono::steady_clock::now();

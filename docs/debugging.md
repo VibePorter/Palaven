@@ -10,7 +10,8 @@
 | `logs/rex/rex_freezes.log` | thread stacks during a freeze, with `switch_profile_freeze_ms` set |
 
 Useful tags: `[me3]`, `[me3-queries]`, `[me3-occlusion]`, `[tex-stream]`, `[null-tex]`, `[clock]`, `[achievements]`,
-`[base-batch]`, `[light-walk]`, `[instancing]`, `[game-draws]`, `[renut A/B]`.
+`[base-batch]`, `[light-walk]`, `[instancing]`, `[game-draws]`, `[renut A/B]`, `[me3-ab]`, `[hitch]`, `[tex-wait]`, `[trace]`,
+`[me3-script]`, `[me3-sound]`, `[shader-origin]`.
 
 In **Ryujinx** logs land in `sdmc:/switch/me3-nx/` of Ryujinx's SD folder, and Ryujinx's own log
 (`Logs/Ryujinx_*.log`) has the guest stack of a crash ("`Guest stack trace`" with offsets into the NRO). Set

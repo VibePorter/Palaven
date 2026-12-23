@@ -79,6 +79,11 @@ REXCVAR_DEFINE_BOOL(renut_missing_input_w1, true, "Renut",
                     "A vertex shader input the declaration does not provide reads (0, 0, 0, 1), D3D's default for a "
                     "missing element (port 19). false: (0, 0, 0, 0), as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ME3 (2026-12-23): UE3's null colour stream (BindStreams).
+REXCVAR_DEFINE_BOOL(me3_renut_one_vertex_streams, false, "ME3/Renderer",
+                    "A vertex stream whose buffer holds one vertex (UE3's null colour buffer, one white colour set with "
+                    "stride 0) gives that vertex to every index. false: the vertices after the first read whatever "
+                    "follows the upload (flickering rocks in London)");
 // ME3 (2026-12-12, ultimate base port 106): the 7e3 clamp (render/pipeline.h kKeyClamp7e3Mask).
 REXCVAR_DEFINE_BOOL(me3_renut_clamp_7e3, true, "ME3/Renderer",
                     "A pixel shader drawing into a 7e3 target (EDRAM format 3 or 12, exponent bias 0) has its output "
@@ -3607,11 +3612,31 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       SetVertexBuffer(cmd, view, slot);
       continue;
     }
-    const StreamSource src = GetStreamSource(device, call, vs, shader_strides, stream);
+    StreamSource src = GetStreamSource(device, call, vs, shader_strides, stream);
+    // ME3 (2026-12-23, me3_renut_one_vertex_streams): a buffer of one vertex, bound by the game with stride 0. Both
+    // back ends take the stride from the pipeline (the layout's, not 0), so the draw read past the upload. The vertex
+    // is written out for every index instead. The
+    // count is rounded up so that the meshes of a frame share the few uploads (FindQueuedStream).
+    const bool repeat = src.data && src.vertex_count == 1 && !(stream == 0 && call.up_vertices) &&
+                        uint64_t(g.first_vertex) + g.vertex_range > 1 && REXCVAR_GET(me3_renut_one_vertex_streams);
+    if (repeat) {
+      static std::vector<uint64_t> told;
+      if (told.size() < 12 && std::find(told.begin(), told.end(), vs.hash) == told.end()) {
+        told.push_back(vs.hash);
+        u32 word = 0;
+        std::memcpy(&word, src.data, 4);
+        RGPU_INFO("[one-vertex] vs {:016X} stream {}: stride {} (device {}, bound {}, shader {}), data {:08X}, {} vertices "
+                  "from {} wanted", vs.hash, stream, src.stride,
+                  u32(device.U8(d3d::kDeviceOffsetStreamStrides + stream)) * 4, vs.bound_strides[stream],
+                  vs.fetch_strides[stream], word, g.vertex_range, g.first_vertex);
+      }
+      src.stride = 0;
+      src.vertex_count = std::bit_ceil(std::max<u32>(g.vertex_range, 256));
+    }
     // A zero stride repeats one vertex for every index.
     const bool constant = src.stride == 0;
     const u32 first = constant ? 0 : g.first_vertex;
-    u32 count = constant ? 1 : g.vertex_range;
+    u32 count = repeat ? src.vertex_count : constant ? 1 : g.vertex_range;
     if (first < src.vertex_count)
       count = std::min(count, src.vertex_count - first);
     else
@@ -3669,7 +3694,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       }
     }
     const plume::RenderVertexBufferView view(alloc.ref, bytes);
-    const plume::RenderInputSlot slot(stream, constant ? 0 : hs.host_stride,
+    const plume::RenderInputSlot slot(stream, constant && !repeat ? 0 : hs.host_stride,
                                       g.per_instance
                                           ? plume::RenderInputSlotClassification::PER_INSTANCE_DATA
                                           : plume::RenderInputSlotClassification::PER_VERTEX_DATA);

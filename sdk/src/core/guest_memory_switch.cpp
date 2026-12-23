@@ -28,6 +28,19 @@ constexpr size_t kBlockSize = 0x200000;
 /* me2-nx-deko (2026-11-06, from renut-nx 1.0.2 / kameo-nx 1.0.1): switch_window_blocks, see RexGmInit. */
 bool g_window_blocks = true;
 
+/*
+ * ME3 (2026-12-23, ultimate base port 56 from mk9-nx, extended): switch_map_fallback. B86 froze on the console at
+ * 03:43:03: svcMapProcessMemory refused one chunk every time, RexGmFaultIn answered no, the page's logical permission
+ * said "accessible", and the draw thread retried the same read 34,000 times a second for ever. mk9-nx had the same
+ * (1 boot in ~25, 0xD401: part of the destination already mapped). With the switch on:
+ *   - the chunk goes in page by page, pages already there are left (MapChunkIntoViewPagewise);
+ *   - a page the kernel still refuses is a hole: the handler reads and writes it through the shadow (RexGmHoleAt);
+ *   - an unmap that fails as a range goes page by page; a commit out of kernel memory blocks (0xCE01) waits up to 5 s;
+ *   - the first failure is kept, with what the kernel says about both sides (RexGmFallbackReport).
+ */
+bool g_map_fallback = false;
+constexpr Result kOutOfBlocks = 0xCE01;
+
 constexpr size_t AlignDown(size_t v, size_t a) { return v & ~(a - 1); }
 constexpr size_t AlignUp(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 
@@ -113,6 +126,8 @@ struct State {
      * memory, and mapping too much exhausts it.
      */
     std::set<std::pair<size_t, size_t>> view_mapped;
+    /* switch_map_fallback: the ones of view_mapped with pages the kernel refused. */
+    std::set<std::pair<size_t, size_t>> view_holes;
 
     size_t   committed = 0;
     size_t   mapped = 0;
@@ -294,13 +309,63 @@ bool ProtectWithPermissions(uint8_t* page, bool read_only) {
     g_read_only = ReadOnly::kSi;
     return true;
 }
+
+/* switch_map_fallback: what happened, for RexGmFallbackReport. */
+struct FallbackSpan {
+    uint64_t address, size;
+    uint32_t type, attr, perm;
+};
+struct FallbackRecord {
+    std::atomic<uint64_t> pagewise{0}, pages_mapped{0}, pages_there{0}, pages_refused{0}, late_pages{0};
+    std::atomic<uint64_t> emulated{0}, unmap_ranges{0}, unmap_failures{0}, block_waits{0};
+    std::atomic<bool> any{false};
+    /* The first failed map (under the lock). */
+    uint32_t rc = 0, page_rc = 0;
+    size_t view = 0, offset = 0, length = 0;
+    uint64_t window = 0;
+    FallbackSpan destination[4] = {}, source[2] = {};
+};
+FallbackRecord g_fallback;
+
+void QuerySpans(uint64_t address, uint64_t length, FallbackSpan* out, size_t count) {
+    const uint64_t end = address + length;
+    for (size_t i = 0; i < count && address < end; ++i) {
+        MemoryInfo info{};
+        u32 page_info = 0;
+        if (R_FAILED(svcQueryMemory(&info, &page_info, address)) || info.size == 0) return;
+        out[i] = {info.addr, info.size, info.type, info.attr, info.perm};
+        address = info.addr + info.size;
+    }
+}
+
+/* Is something mapped and readable at this page? */
+bool PageIsThere(const uint8_t* page) {
+    MemoryInfo info{};
+    u32 page_info = 0;
+    return R_SUCCEEDED(svcQueryMemory(&info, &page_info, reinterpret_cast<u64>(page))) &&
+           (info.type & 0xFF) != MemType_Unmapped && (info.perm & Perm_R) != 0;
+}
+
+void UnmapRangeOrPages(State& s, size_t win_off, uint8_t* src, size_t len) {
+    if (R_SUCCEEDED(svcUnmapProcessMemory(s.base + win_off, Proc(), reinterpret_cast<u64>(src), len))) {
+        s.mapped -= len;
+        return;
+    }
+    if (!g_map_fallback) return;
+    g_fallback.unmap_ranges.fetch_add(1, std::memory_order_relaxed);
+    g_fallback.any.store(true, std::memory_order_release);
+    for (size_t p = 0; p < len; p += kPageSize) {
+        if (R_SUCCEEDED(svcUnmapProcessMemory(s.base + win_off + p, Proc(), reinterpret_cast<u64>(src + p), kPageSize)))
+            s.mapped -= kPageSize;
+        else
+            g_fallback.unmap_failures.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void UnmapWindowRange(State& s, size_t win_off, uint8_t* src, size_t len) {
     if (g_read_only == ReadOnly::kSi) {
         /* No holes here: everything was mapped, watched or not. */
-        if (R_SUCCEEDED(svcUnmapProcessMemory(s.base + win_off, Proc(),
-                                              reinterpret_cast<u64>(src), len))) {
-            s.mapped -= len;
-        }
+        UnmapRangeOrPages(s, win_off, src, len);
         return;
     }
     const size_t end = win_off + len;
@@ -313,11 +378,7 @@ void UnmapWindowRange(State& s, size_t win_off, uint8_t* src, size_t len) {
             continue;
         }
         const size_t stop = (it != s.protection.end() && it->first < end) ? it->first : end;
-        if (R_SUCCEEDED(svcUnmapProcessMemory(s.base + cur, Proc(),
-                                              reinterpret_cast<u64>(src + (cur - win_off)),
-                                              stop - cur))) {
-            s.mapped -= stop - cur;
-        }
+        UnmapRangeOrPages(s, cur, src + (cur - win_off), stop - cur);
         cur = stop;
     }
 }
@@ -409,6 +470,67 @@ bool MapChunkIntoView(State& s, size_t view_index, const Chunk& c) {
     return true;
 }
 
+/*
+ * switch_map_fallback: the chunk's map into the view failed as a whole, so its pages go in one by one. A page already
+ * there stays. The chunk then counts as in the view, so this runs once per chunk and view; pages the kernel refused are
+ * remembered as holes. Protected pages as in MapWindowRange.
+ */
+void MapChunkIntoViewPagewise(State& s, size_t view_index, const Chunk& c) {
+    const View& v = s.views[view_index];
+    size_t lo, hi;
+    if (!Intersect(c.offset, c.length, v.offset, v.length, &lo, &hi)) return;
+    const size_t win_off = static_cast<size_t>(v.base - s.base) + (lo - v.offset);
+    uint8_t* src = static_cast<uint8_t*>(c.shadow) + (lo - c.offset);
+    const bool first = g_fallback.pagewise.fetch_add(1, std::memory_order_relaxed) == 0;
+    if (first) {
+        g_fallback.rc = s.last_result;
+        g_fallback.view = view_index;
+        g_fallback.offset = lo;
+        g_fallback.length = hi - lo;
+        g_fallback.window = reinterpret_cast<uint64_t>(s.base) + win_off;
+        QuerySpans(g_fallback.window, hi - lo, g_fallback.destination, 4);
+        QuerySpans(reinterpret_cast<uint64_t>(src), hi - lo, g_fallback.source, 2);
+    }
+    size_t mapped = 0, there = 0, refused = 0;
+    for (size_t p = 0; p < hi - lo; p += kPageSize) {
+        const bool guarded = s.protection.count(win_off + p) != 0;
+        if (guarded && g_read_only != ReadOnly::kSi) continue;
+        uint8_t* const page = s.base + win_off + p;
+        const Result rc = svcMapProcessMemory(page, Proc(), reinterpret_cast<u64>(src + p), kPageSize);
+        if (R_SUCCEEDED(rc)) {
+            s.mapped += kPageSize;
+            mapped++;
+            if (guarded) ProtectWithPermissions(page, true);
+        } else if (PageIsThere(page)) {
+            there++;
+        } else {
+            refused++;
+            if (first) g_fallback.page_rc = rc;
+        }
+    }
+    g_fallback.pages_mapped.fetch_add(mapped, std::memory_order_relaxed);
+    g_fallback.pages_there.fetch_add(there, std::memory_order_relaxed);
+    g_fallback.pages_refused.fetch_add(refused, std::memory_order_relaxed);
+    g_fallback.any.store(true, std::memory_order_release);
+    s.view_mapped.insert({view_index, c.offset});
+    if (refused) s.view_holes.insert({view_index, c.offset});
+}
+
+/* One page of a chunk with holes: there by now, or mapped by one more try? */
+bool FillHole(State& s, size_t view_index, const Chunk& c, size_t offset) {
+    const View& v = s.views[view_index];
+    offset = AlignDown(offset, kPageSize);
+    uint8_t* const page = v.base + (offset - v.offset);
+    if (PageIsThere(page)) return true;
+    if (R_FAILED(svcMapProcessMemory(page, Proc(),
+                                     reinterpret_cast<u64>(static_cast<uint8_t*>(c.shadow) + (offset - c.offset)),
+                                     kPageSize)))
+        return false;
+    s.mapped += kPageSize;
+    g_fallback.late_pages.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 void UnmapChunkFromViews(State& s, const Chunk& c) {
     for (size_t i = 0; i < s.views.size(); i++) {
         auto it = s.view_mapped.find({i, c.offset});
@@ -420,6 +542,7 @@ void UnmapChunkFromViews(State& s, const Chunk& c) {
         uint8_t* src = static_cast<uint8_t*>(c.shadow) + (lo - c.offset);
         UnmapWindowRange(s, win_off, src, hi - lo);
         s.view_mapped.erase(it);
+        s.view_holes.erase({i, c.offset});
     }
 }
 
@@ -613,12 +736,20 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access) {
         }
         memset(backing, 0, sz);
 
-        virtmemLock();
-        void* shadow = virtmemFindCodeMemory(sz, align);
-        Result rc = shadow ? svcMapProcessCodeMemory(Proc(), reinterpret_cast<u64>(shadow),
-                                                     reinterpret_cast<u64>(backing), sz)
-                           : 0;
-        virtmemUnlock();
+        void* shadow = nullptr;
+        Result rc = 0;
+        for (int attempt = 0;; ++attempt) {
+            virtmemLock();
+            shadow = virtmemFindCodeMemory(sz, align);
+            rc = shadow ? svcMapProcessCodeMemory(Proc(), reinterpret_cast<u64>(shadow),
+                                                  reinterpret_cast<u64>(backing), sz)
+                        : 0;
+            virtmemUnlock();
+            if (!g_map_fallback || !shadow || rc != kOutOfBlocks || attempt >= 50) break;
+            g_fallback.block_waits.fetch_add(1, std::memory_order_relaxed);
+            g_fallback.any.store(true, std::memory_order_release);
+            svcSleepThread(100000000);
+        }
 
         if (!shadow) {
             free(backing);
@@ -688,8 +819,60 @@ bool RexGmFaultIn(uint64_t window_address) {
                                            reinterpret_cast<uint64_t>(s.views[vi].base));
     Chunk* c = ChunkAt(s, off);
     if (!c) return false;                                       /* not committed */
-    if (s.view_mapped.count({vi, c->offset}) != 0) return false; /* already there */
-    return MapChunkIntoView(s, vi, *c);
+    if (s.view_mapped.count({vi, c->offset}) != 0) {             /* already there */
+        return !s.view_holes.empty() && s.view_holes.count({vi, c->offset}) != 0 && FillHole(s, vi, *c, off);
+    }
+    if (MapChunkIntoView(s, vi, *c)) return true;
+    if (!g_map_fallback) return false;
+    MapChunkIntoViewPagewise(s, vi, *c);
+    return PageIsThere(reinterpret_cast<const uint8_t*>(AlignDown(window_address, kPageSize)));
+}
+
+void RexGmSetMapFallback(bool on) { g_map_fallback = on; }
+
+bool RexGmHoleAt(uint64_t window_address) {
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.base || s.view_holes.empty()) return false;
+    size_t vi = 0;
+    if (!ViewIndexFor(s, window_address, &vi)) return false;
+    const size_t off = s.views[vi].offset +
+                       static_cast<size_t>(window_address - reinterpret_cast<uint64_t>(s.views[vi].base));
+    const Chunk* c = ChunkAt(s, off);
+    return c && s.view_holes.count({vi, c->offset}) != 0 &&
+           !PageIsThere(reinterpret_cast<const uint8_t*>(AlignDown(window_address, kPageSize)));
+}
+
+void RexGmNoteHoleAccess(void) { g_fallback.emulated.fetch_add(1, std::memory_order_relaxed); }
+
+bool RexGmFallbackReport(char* out, size_t size) {
+    if (!g_fallback.any.load(std::memory_order_acquire) || size == 0) return false;
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const auto n = [](const std::atomic<uint64_t>& a) {
+        return static_cast<unsigned long long>(a.load(std::memory_order_relaxed));
+    };
+    int at = snprintf(out, size,
+                      "[gm-fallback] chunks mapped page by page %llu (pages %llu mapped, %llu already there, %llu refused, "
+                      "%llu mapped later), accesses through the shadow %llu; unmaps page by page %llu (%llu pages failed); "
+                      "waits for kernel memory blocks %llu",
+                      n(g_fallback.pagewise), n(g_fallback.pages_mapped), n(g_fallback.pages_there),
+                      n(g_fallback.pages_refused), n(g_fallback.late_pages), n(g_fallback.emulated),
+                      n(g_fallback.unmap_ranges), n(g_fallback.unmap_failures), n(g_fallback.block_waits));
+    const auto add = [&](const char* name, const FallbackSpan& f) {
+        if (f.size && at > 0 && static_cast<size_t>(at) < size)
+            at += snprintf(out + at, size - at, "; %s 0x%llX + 0x%llX type 0x%X attr 0x%X perm %u", name,
+                           static_cast<unsigned long long>(f.address), static_cast<unsigned long long>(f.size), f.type,
+                           f.attr, f.perm);
+    };
+    if (g_fallback.pagewise.load(std::memory_order_relaxed) && at > 0 && static_cast<size_t>(at) < size) {
+        at += snprintf(out + at, size - at, ". First: error 0x%X (a page alone: 0x%X), view %zu, chunk 0x%zX + 0x%zX at 0x%llX",
+                       g_fallback.rc, g_fallback.page_rc, g_fallback.view, g_fallback.offset, g_fallback.length,
+                       static_cast<unsigned long long>(g_fallback.window));
+        for (const FallbackSpan& f : g_fallback.destination) add("window", f);
+        for (const FallbackSpan& f : g_fallback.source) add("shadow", f);
+    }
+    return true;
 }
 
 bool RexGmDecommit(size_t offset, size_t length) {

@@ -79,8 +79,12 @@ Useful for logic checks and RenderDoc, and it captures the shaders the game comp
 . tools\win\env.ps1
 cd app; cmake --preset win-pc; cd ..
 powershell -File tools\win\run.ps1 out\pc_build_a.log "ninja -C out\pc renut_gpu/shader_cache.cpp"   # shaders
+python tools\me3\embed_shader_cache.py out\pc\renut_gpu\shader_cache.cpp                           # after each shader step
 powershell -File tools\win\run.ps1 out\pc_build_b.log "cmake --build out\pc --target sa2"            # program
 ```
+
+`shader_cache.cpp` is about 1.2 GB of numbers, and clang can run out of memory on it even with 32 GB of RAM.
+`embed_shader_cache.py` (needs numpy and a clang with `#embed`, 19 or newer) moves the numbers into two binary files.
 
 The result is `out\pc\sa2.exe`. The game is chosen at configure time with `PORT_GAME=me3` (the default).
 
@@ -127,6 +131,11 @@ python tools/deko3d_cache_index.py out/deko3d_cache_all/deko3d_shaders.bin
 ```
 
 and copy its `deko3d_shaders.bin` + `.idx` over the ones in the SD folder. Rebuild it after any shader reconversion.
+
+Two more optional files next to the NRO reduce stalls: `deko3d_shaders.pack`, the same cache as one small file that is
+kept in RAM (`python tools/deko3d_cache_pack.py out/deko3d_cache_all/deko3d_shaders.bin`), and `pipeline_seed.bin`, a list
+of pipelines to build ahead, made from the lists of earlier runs (`tools/me3/pipeline_seed.py`). Rebuild the pack
+whenever `deko3d_shaders.bin` changes.
 
 | Variation | |
 | :--- | :--- |

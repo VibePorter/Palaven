@@ -205,16 +205,19 @@ void me3::LightCheckSlow(const uint8_t* base, uint32_t node, uint32_t live) {
 }
 
 // Both change the primitive's list.
+void Me3ObjectTableDrop(uint32_t primitive);  // me3_object_table.cpp
 REX_EXTERN(__imp__sub_829F4E70);
 REX_HOOK_RAW(sub_829F4E70) {  // r3 node, r4 light, r5 primitive
   LightListsInit();
   const uint32_t primitive = ctx.r5.u32;
   __imp__sub_829F4E70(ctx, base);
   if (me3::g_light_lists) Drop(primitive);
+  Me3ObjectTableDrop(primitive);
 }
 REX_EXTERN(__imp__sub_829F53E0);
 REX_HOOK_RAW(sub_829F53E0) {  // r3 node
   const uint32_t primitive = L32(base, ctx.r3.u32 + 0x10);
   __imp__sub_829F53E0(ctx, base);
   if (me3::g_light_lists) Drop(primitive);
+  Me3ObjectTableDrop(primitive);
 }

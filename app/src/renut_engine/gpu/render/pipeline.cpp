@@ -66,6 +66,13 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_variant_log, false, "Banjo/Renut",
 REXCVAR_DEFINE_STRING(renut_pipeline_list, "pipeline_list.bin", "Nuts&Bolts/Graphics",
                       "The pipelines the renderer has built, which it builds ahead of use at the "
                       "next start (delete it to start over)");
+// ME3 (2026-12-23, console B83: 1,541 pipelines in an hour were in no list yet, first visits, and were built on the render
+// thread). The PC build makes the same keys but for the output trim and its baked depth bias (2,388 of a console list's
+// 2,507 are in the PC's), so what was drawn there is shipped as a second list, read only (tools/me3/pipeline_seed.py).
+REXCVAR_DEFINE_STRING(me3_pipeline_seed, "", "ME3/Renderer",
+                      "A second pipeline list, never written, whose pipelines are built ahead as renut_pipeline_list's "
+                      "are (once the game has made their shaders). Empty or missing: none")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(mgr_renut_color_depth_bias, 4096, "MGR/Renderer",
                      "Constant depth bias units a depth-tested colour draw leans toward passing (toward the camera for "
                      "GREATER/GEQUAL), clamped to 1e-6 of depth, so a surface does not fail its own depth prepass by the "
@@ -1129,6 +1136,52 @@ std::vector<std::unique_ptr<Job>> LoadList() {
   return jobs;
 }
 
+// ME3 (2026-12-23, me3_pipeline_seed): the shipped list's pipelines the player's own list lacks. They count as listed, so
+// the own list does not repeat them.
+void AddSeedList(std::vector<std::unique_ptr<Job>> &jobs) {
+  const std::string name = REXCVAR_GET(me3_pipeline_seed);
+  if (name.empty())
+    return;
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::filesystem::path path = banjo::renut_gpu::NextToExecutable(name);
+  std::FILE *in = std::fopen(path.string().c_str(), "rb");
+  if (!in) {
+    RGPU_INFO("Pipeline seed {}: not there", path.string());
+    return;
+  }
+  std::vector<char> bytes;
+  std::fseek(in, 0, SEEK_END);
+  const long length = std::ftell(in);
+  std::fseek(in, 0, SEEK_SET);
+  if (length > 0 && length < (64l << 20)) {
+    bytes.resize(size_t(length));
+    bytes.resize(std::fread(bytes.data(), 1, bytes.size(), in));
+  }
+  std::fclose(in);
+  ListHeader header{};
+  if (bytes.size() >= sizeof(header))
+    std::memcpy(&header, bytes.data(), sizeof(header));
+  if (std::memcmp(header.magic, kListMagic, 4) != 0 || header.version != kListVersion ||
+      header.key_size != sizeof(PipelineKey) || header.streams != kMaxVertexStreams) {
+    RGPU_WARN("Pipeline seed {}: not a list of this version; not used", path.string());
+    return;
+  }
+  size_t records = 0, added = 0, unknown = 0, record_end = 0;
+  for (size_t at = sizeof(header); WellFormedRecord(bytes.data() + at, bytes.size() - at, record_end); at += record_end) {
+    ++records;
+    auto job = std::make_unique<Job>();
+    if (!DecodeRecord(bytes.data() + at + sizeof(u32), record_end - sizeof(u32), *job)) {
+      ++unknown;
+    } else if (g_list.listed.insert(job->hash)) {
+      jobs.push_back(std::move(job));
+      ++added;
+    }
+  }
+  RGPU_INFO("Pipeline seed {}: {} pipelines, {} of them not in the own list ({} with shaders this build lacks), {:.0f} ms",
+            path.string(), records, added, unknown,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+}
+
 // ---------------------------------------------------------------------------
 // Building the listed pipelines ahead
 // ---------------------------------------------------------------------------
@@ -1548,6 +1601,7 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
 
 void StartPipelinePrebuild() {
   std::vector<std::unique_ptr<Job>> jobs = LoadList();
+  AddSeedList(jobs);  // ME3 (2026-12-23, me3_pipeline_seed)
   if (jobs.empty())
     return;
   std::lock_guard lock(g_prebuild.mutex);

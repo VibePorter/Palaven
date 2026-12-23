@@ -1,9 +1,9 @@
 # ME3 PC smoke test (2026-12-22): resumes a COPY of one save and stands still; a picture every ShotEvery s, then stops the game.
 #   powershell -File tools\me3\smoke\resume.ps1 -Save <...\career\Save_0006.xbsav> [-Seconds 170] [-MoreInput '80:RX+:3;84:LY+:2;'] [-ExtraArguments '--cvar=value',...]
-param([Parameter(Mandatory)][string]$Save, [int]$Seconds = 170, [int]$Height = 360, [int]$ShotEvery = 15, [string]$MoreInput = '', [string[]]$ExtraArguments = @())
+param([Parameter(Mandatory)][string]$Save, [int]$Seconds = 170, [int]$Height = 360, [int]$ShotEvery = 15, [string]$MoreInput = '', [string[]]$ExtraArguments = @(), [int]$Slot = 0)
 $ErrorActionPreference = 'Stop'
 $script = '30:START;34:START;38:START;42:START;58:A;' + $MoreInput
-$run = & (Join-Path $PSScriptRoot 'start.ps1') -Name resume -Height $Height -InputScript $script -ExtraArguments $ExtraArguments -Save $Save
+$run = & (Join-Path $PSScriptRoot 'start.ps1') -Name resume -Height $Height -InputScript $script -ExtraArguments $ExtraArguments -Save $Save -Slot $Slot
 $run
 $id = [int](Get-Content (Join-Path $run 'pid.txt'))
 $p = Get-Process -Id $id; $begin = Get-Date; $k = 0

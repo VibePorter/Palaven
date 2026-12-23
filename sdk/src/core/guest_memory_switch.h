@@ -142,6 +142,17 @@ bool RexGmDecommit(size_t offset, size_t length);
  */
 bool RexGmFaultIn(uint64_t window_address);
 
+/*
+ * ME3 (2026-12-23, ultimate base port 56, extended): when the kernel refuses to map a chunk into a view (cvar
+ * switch_map_fallback, set before the first commit): the chunk goes in page by page; a page refused even so is a hole
+ * (RexGmHoleAt), which the exception handler reads and writes through the shadow instead of retrying for ever.
+ */
+void RexGmSetMapFallback(bool on);
+bool RexGmHoleAt(uint64_t window_address);
+void RexGmNoteHoleAccess(void);
+/* One line about the failures so far, with the first one's error; false if there were none. */
+bool RexGmFallbackReport(char* out, size_t size);
+
 /**
  * Changes the logical permissions of a range of the window.
  *

@@ -47,6 +47,7 @@
 
 // me2-nx-deko (2026-11-06): defined at the end of this file.
 bool RexWindowBlocksOn();
+bool RexMapFallbackOn();  // ME3 (2026-12-23): the same
 // me2-nx-deko (2026-11-06): what ui/switch_code_blocks.cpp did, before there was a log.
 extern "C" const char* RexCodeBlocksStatus(void);
 #include <rex/memory/utils.h>
@@ -281,6 +282,7 @@ FileMappingHandle CreateFileMappingHandle(const std::filesystem::path& path, siz
   // window of the guest memory core, and it is reserved here, empty. Real memory
   // arrives with AllocFixed(kCommit).
   if (!RexGmBase()) RexGmSetWindowBlocks(RexWindowBlocksOn());  // me2-nx-deko (2026-11-06)
+  if (!RexGmBase()) RexGmSetMapFallback(RexMapFallbackOn());     // ME3 (2026-12-23)
   if (!RexGmBase() && !RexGmInit(AlignUp(length))) {
     REXLOG_ERROR("Could not reserve the guest window of 0x{:X} bytes. "
                  "Title takeover is required: in applet mode there is no room.",
@@ -346,5 +348,12 @@ REXCVAR_DEFINE_INT32(switch_tlb_test_s, 0, "Switch",
                      "console's numbers mean anything. 0: never");
 
 bool RexWindowBlocksOn() { return REXCVAR_GET(switch_window_blocks); }
+
+REXCVAR_DEFINE_BOOL(switch_map_fallback, false, "Switch",
+                    "When the kernel refuses to map a block of game memory: map it page by page, and reach pages it still "
+                    "refuses through the second mapping, instead of retrying the same access for ever (B86's black screen, "
+                    "2026-12-23). Failures are in rex_profile.log ('[gm-fallback]')");
+
+bool RexMapFallbackOn() { return REXCVAR_GET(switch_map_fallback); }
 
 #endif  // REX_PLATFORM_SWITCH

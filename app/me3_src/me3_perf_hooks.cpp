@@ -54,6 +54,8 @@
 
 #include <fmt/format.h>
 
+#include "me3_small_lights.h"
+
 REXCVAR_DECLARE(bool, me3_light_shadow_count);
 REXCVAR_DEFINE_BOOL(me3_relink_skip_same, true, "ME3",
                     "Skip a primitive transform update (remove from and add to the scene, every light tested again) "
@@ -212,6 +214,13 @@ REX_HOOK_RAW(sub_829F1650) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // 2. Small-light cut
+me3::SmallLights me3::g_small_lights;
+namespace me3_static {
+void HelperReadsDone();  // me3_static_helper.cpp
+}
+bool Me3StaticLightLive();                    // me3_static_light.cpp: our own sunlight pass makes the test itself
+void Me3StaticLightFilterTime(int64_t ns);  // what the walk below costs that pass's lists
+
 namespace {
 
 struct LightSettings {
@@ -267,14 +276,7 @@ int32_t GetterK(const uint8_t* base, uint32_t vtbl) {
   return k;
 }
 
-inline bool Small(const uint8_t* base, uint32_t psi, const float cam[3], float factor, float max_radius) {
-  if (!GuestOk(psi)) return false;
-  const float r = LF(base, psi + 0x4C);
-  if (!(r > 0.0f) || r > max_radius) return false;
-  const float dx = LF(base, psi + 0x34) - cam[0], dy = LF(base, psi + 0x38) - cam[1], dz = LF(base, psi + 0x3C) - cam[2];
-  const float d = r * factor;
-  return dx * dx + dy * dy + dz * dz > d * d;  // false for NaN
-}
+using me3::SmallForLight;
 
 struct ListSave {
   uint32_t array_va = 0;
@@ -356,7 +358,7 @@ void MaskStatic(uint8_t* base, uint32_t info, uint32_t view, const float cam[3],
           if (!GuestOk(wva) || !(L32(base, wva) & mask)) continue;
           ++g_ls.st_visible;
           const uint32_t mesh = L32(base, refs + ref_stride * uint32_t(i) + ref_mesh);
-          if (!GuestOk(mesh) || !Small(base, L32(base, mesh + 0xE8), cam, factor, max_radius)) {
+          if (!GuestOk(mesh) || !SmallForLight(base, L32(base, mesh + 0xE8), cam, factor, max_radius)) {
             ++drawn;
             continue;
           }
@@ -378,6 +380,7 @@ void MaskStatic(uint8_t* base, uint32_t info, uint32_t view, const float cam[3],
 }  // namespace
 
 REX_HOOK_RAW(sub_829EA728) {
+  me3::g_small_lights.light = ctx.r4.u32;
   const LightSettings& cfg = LightCfg();
   if (cfg.factor <= 0) {
     __imp__sub_829EA728(ctx, base);
@@ -414,6 +417,8 @@ REX_HOOK_RAW(sub_829EA728) {
   }
   t_lists.clear();
   t_bits.clear();
+  const bool sun = info && kind == 0, ours = sun && Me3StaticLightLive();
+  if (!ours) me3_static::HelperReadsDone();  // the visibility bits are masked below
   for (int32_t v = 0; v < views && v < 4 && GuestOk(view_data); ++v) {
     const uint32_t view = view_data + uint32_t(v) * 0xFE0u;
     const float cam[3] = {LF(base, view + 0x2F0), LF(base, view + 0x2F4), LF(base, view + 0x2F8)};
@@ -432,7 +437,7 @@ REX_HOOK_RAW(sub_829EA728) {
         uint32_t kept = 0;
         for (int32_t i = 0; i < count; ++i) {
           const uint32_t psi = save.items[size_t(i)];
-          if (Small(base, psi, cam, factor, cfg.max_radius)) {
+          if (SmallForLight(base, psi, cam, factor, cfg.max_radius)) {
             ++g_ls.dyn_left;
           } else {
             S32(base, data + 4 * kept, psi);
@@ -447,9 +452,18 @@ REX_HOOK_RAW(sub_829EA728) {
       }
     }
     // Static meshes.
-    if (info) MaskStatic(base, info, view, cam, factor, cfg.max_radius, kind);
+    if (info && !ours) {
+      const auto start = sun ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      MaskStatic(base, info, view, cam, factor, cfg.max_radius, kind);
+      if (sun) Me3StaticLightFilterTime(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+    }
   }
+  me3::SmallLights& small = me3::g_small_lights;
+  small = {ours, factor, cfg.max_radius, 0, 0, light};
   __imp__sub_829EA728(ctx, base);
+  small.ours = false;
+  g_ls.st_visible += small.visible;
+  g_ls.st_left += small.left;
   for (const ListSave& s : t_lists) {
     const uint32_t data = L32(base, s.array_va);
     for (size_t i = 0; i < s.items.size(); ++i) S32(base, data + 4 * uint32_t(i), s.items[i]);
@@ -508,10 +522,15 @@ void CullReport(bool on) {
 }
 }  // namespace
 
+void Me3ObjectTableSee(const uint8_t* base, uint32_t compact, double dist);  // me3_object_table.cpp
+static void RunCull(PPCContext& ctx, uint8_t* base) {
+  Me3ObjectTableSee(base, ctx.r4.u32, ctx.f1.f64);
+  __imp__sub_82AC3E90(ctx, base);
+}
 REX_HOOK_RAW(sub_82AC3E90) {
   const CullSettings& cfg = CullCfg();
   if (cfg.factor <= 0) {
-    __imp__sub_82AC3E90(ctx, base);
+    RunCull(ctx, base);
     return;
   }
   const bool on = AbOn(cfg.ab_s, cfg.start);
@@ -520,7 +539,7 @@ REX_HOOK_RAW(sub_82AC3E90) {
   const uint32_t compact = ctx.r4.u32;
   const uint32_t psi = GuestOk(compact) ? L32(base, compact) : 0;
   if (!GuestOk(psi) || int32_t(L32(base, psi + 0x14)) <= 0) {
-    __imp__sub_82AC3E90(ctx, base);
+    RunCull(ctx, base);
     return;
   }
   ++g_cs.statics;
@@ -532,23 +551,23 @@ REX_HOOK_RAW(sub_82AC3E90) {
   const double dist_sq = ctx.f1.f64;
   if (dist_sq > double(orig)) ++g_cs.already_far;
   if (!(r > 0.0f) || r > cfg.max_radius) {
-    __imp__sub_82AC3E90(ctx, base);
+    RunCull(ctx, base);
     return;
   }
   const float reach = std::max(r * float(cfg.factor), cfg.min_distance);
   const float lim = reach * reach;
   if (!(lim < orig)) {  // the primitive's own distance is already shorter (or NaN)
-    __imp__sub_82AC3E90(ctx, base);
+    RunCull(ctx, base);
     return;
   }
   ++g_cs.lowered;
   if (dist_sq > double(lim) && !(dist_sq > double(orig)) && on) ++g_cs.cut;
   if (!on) {
-    __imp__sub_82AC3E90(ctx, base);
+    RunCull(ctx, base);
     return;
   }
   S32(base, max_va, FBits(lim));
-  __imp__sub_82AC3E90(ctx, base);
+  RunCull(ctx, base);
   S32(base, max_va, orig_bits);
 }
 

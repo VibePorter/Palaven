@@ -43,6 +43,20 @@
 
 extern std::atomic<uint64_t> g_sa2_game_frames;
 
+// me3_static_links.cpp (stage 0 of the static world renderer, a count): fed by the hooks below.
+extern bool g_me3_static_links_open;
+bool Me3StaticLinksOn();
+void Me3StaticLinksConstants(bool pixel, const PPCContext& ctx, const uint8_t* base);
+void Me3StaticLinksReason(int reason);
+void Me3StaticLinksMesh(uint32_t mesh);
+void Me3StaticLinksDraw(const uint8_t* base, bool before, uint32_t start, uint32_t count);
+void Me3StaticLinksList(PPCContext& ctx, uint8_t* base, int list, PPCFunc* original);
+void Me3StaticLinksSetup(PPCContext& ctx, uint8_t* base, PPCFunc* original);
+static inline bool Links() { return g_me3_static_links_open && Me3StaticLinksOn(); }
+
+REXCVAR_DECLARE(bool, me3_static_links_count);
+REXCVAR_DECLARE(bool, me3_static_prepass);
+REXCVAR_DECLARE(bool, me3_static_base);
 REXCVAR_DEFINE_BOOL(me3_static_replay_compare, false, "ME3/Diagnostics",
                     "Static base-pass worker, step 1: record each static mesh's setter calls and compare them with its "
                     "previous frame's ('[static-replay]' lines every 10 s). Changes nothing")
@@ -149,6 +163,10 @@ bool On() {
     if (v) REXLOG_INFO("[static-replay] compare mode on: static base-pass setups are recorded, nothing is replaced");
     return v;
   }();
+  return on;
+}
+bool Counting() {  // me3_static_links.cpp takes the lists
+  static const bool on = REXCVAR_GET(me3_static_links_count);
   return on;
 }
 State* Recording() {
@@ -484,7 +502,29 @@ void Me3PrepassBatchConstants(bool pixel, const PPCContext& ctx, const uint8_t* 
 bool Me3BaseBatchArmed();  // me3_base_batch.cpp: the same for the main colour pass
 void Me3BaseBatchConstants(bool pixel, const PPCContext& ctx);
 bool Me3BaseBatchList(PPCContext& ctx, uint8_t* base, int kind);
+bool Me3StaticBaseList(PPCContext& ctx, uint8_t* base, int kind, PPCFunc* original);  // me3_static_base.cpp
+void Me3StaticBaseOtherTime(int kind, int64_t ns, uint64_t draws);
+void Me3StaticBaseMesh(uint32_t policy, uint32_t mesh);
+extern bool g_me3_static_base_checking;
+extern bool g_me3_static_light_checking;  // me3_static_light.cpp
+void Me3StaticLightMesh(uint32_t policy, uint32_t mesh);
+extern std::atomic<uint64_t> g_me2_draws_total;
+struct Me3StaticBaseOther {  // times a list as it is without me3_static_base
+  static bool On() {
+    static const bool on = REXCVAR_GET(me3_static_base);
+    return on;
+  }
+  int kind;
+  uint64_t draws = g_me2_draws_total.load(std::memory_order_relaxed);
+  Clock::time_point start = On() ? Clock::now() : Clock::time_point{};
+  explicit Me3StaticBaseOther(int kind) : kind(kind) {}
+  ~Me3StaticBaseOther() {
+    if (On()) Me3StaticBaseOtherTime(kind, std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count(),
+                                     g_me2_draws_total.load(std::memory_order_relaxed) - draws);
+  }
+};
 void Me3StaticReplayConstants(bool pixel, const PPCContext& ctx, const uint8_t* base) {
+  if (Links()) return Me3StaticLinksConstants(pixel, ctx, base);
   if (Me3PrepassBatchArmed()) {
     Me3PrepassBatchConstants(pixel, ctx, base);
     return;
@@ -526,15 +566,21 @@ void Me3StaticReplayBlock(uint32_t device, uint32_t at, uint32_t bytes) {
   if (State* const s = Recording(); s && device == s->device) Explain(*s, at, bytes);
 }
 // The atomic-free test for the hooks of hot setters.
-bool Me3StaticReplayRecording() { return Recording() != nullptr || Me3PrepassBatchArmed() || Me3BaseBatchArmed(); }
+bool Me3StaticReplayRecording() { return Links() || Recording() != nullptr || Me3PrepassBatchArmed() || Me3BaseBatchArmed(); }
 
 REX_EXTERN(__imp__sub_829D4ED8);
 REX_HOOK_RAW(sub_829D4ED8) {
+  if (Counting()) return Me3StaticLinksList(ctx, base, 2, __imp__sub_829D4ED8);
+  if (!On() && Me3StaticBaseList(ctx, base, 1, __imp__sub_829D4ED8)) return;
+  Me3StaticBaseOther other(1);
   if (!On() && Me3BaseBatchList(ctx, base, 1)) return;
   DrawList(ctx, base, 0, __imp__sub_829D4ED8);
 }
 REX_EXTERN(__imp__sub_829D5448);
 REX_HOOK_RAW(sub_829D5448) {
+  if (Counting()) return Me3StaticLinksList(ctx, base, 3, __imp__sub_829D5448);
+  if (!On() && Me3StaticBaseList(ctx, base, 0, __imp__sub_829D5448)) return;
+  Me3StaticBaseOther other(0);
   if (!On() && Me3BaseBatchList(ctx, base, 0)) return;
   DrawList(ctx, base, 1, __imp__sub_829D5448);
 }
@@ -542,6 +588,9 @@ REX_HOOK_RAW(sub_829D5448) {
 // The third list has no static replay: only the groups. Its two callers' generated code calls sub_829D5278 (2026-12-22).
 REX_EXTERN(__imp__sub_829D5278);
 REX_HOOK_RAW(sub_829D5278) {
+  if (Counting()) return Me3StaticLinksList(ctx, base, 4, __imp__sub_829D5278);
+  if (!On() && Me3StaticBaseList(ctx, base, 2, __imp__sub_829D5278)) return;
+  Me3StaticBaseOther other(2);
   if (!On() && Me3BaseBatchList(ctx, base, 2)) return;
   __imp__sub_829D5278(ctx, base);
 }
@@ -570,6 +619,7 @@ REX_EXTERN(__imp__sub_82B63CC8);
 REX_HOOK_RAW(sub_82B63CC8) {  // stream source
   const uint32_t stream = ctx.r3.u32, instances = ctx.r8.u32;
   if (!Me3NativeStream(ctx, base)) __imp__sub_82B63CC8(ctx, base);
+  if (instances > 1 && Links()) Me3StaticLinksReason(2);
   if (State* const s = Recording()) {
     if (stream >= 16) return;
     if (instances > 1) s->rec.reasons |= 1u << kInstanced;
@@ -592,18 +642,26 @@ REX_HOOK_RAW(sub_82B6CB50) {  // rasterizer state
 
 REX_EXTERN(__imp__sub_82B63FD8);
 REX_HOOK_RAW(sub_82B63FD8) {  // scissor
+  if (Links()) Me3StaticLinksReason(0);
   if (State* const s = Recording()) s->rec.reasons |= 1u << kScissor;
   __imp__sub_82B63FD8(ctx, base);
 }
 
 REX_EXTERN(__imp__sub_825CC958);
 REX_HOOK_RAW(sub_825CC958) {  // PS bool constant: the LOD fade
+  if (Links()) Me3StaticLinksReason(1);
   if (State* const s = Recording()) s->rec.reasons |= 1u << kFade;
   __imp__sub_825CC958(ctx, base);
 }
 
 REX_EXTERN(__imp__sub_82B65490);
 REX_HOOK_RAW(sub_82B65490) {  // RHIDrawIndexedPrimitive
+  if (Links()) {
+    Me3StaticLinksDraw(base, true, ctx.r5.u32, ctx.r6.u32);
+    __imp__sub_82B65490(ctx, base);
+    Me3StaticLinksDraw(base, false, 0, 0);
+    return;
+  }
   State* const s = Recording();
   if (!s) {
     __imp__sub_82B65490(ctx, base);
@@ -627,12 +685,35 @@ REX_HOOK_RAW(sub_82B65490) {  // RHIDrawIndexedPrimitive
 // The prepass lists (me3-nx: RenderPrePass sub_82A0C5C8 calls them with (list, view, view+0x544)).
 REX_EXTERN(__imp__sub_82A11760);
 bool Me3PrepassBatchList(PPCContext& ctx, uint8_t* base);  // me3_prepass_batch.cpp
+bool Me3StaticPrepassList(PPCContext& ctx, uint8_t* base, PPCFunc* original);  // me3_static_prepass.cpp
+bool Me3StaticPrepassChecking();
+void Me3StaticPrepassOtherTime(int64_t ns, uint64_t draws);
+extern std::atomic<uint64_t> g_me2_draws_total;
+struct Me3StaticPrepassOther {
+  static bool On() {
+    static const bool on = REXCVAR_GET(me3_static_prepass);
+    return on;
+  }
+  uint64_t draws = g_me2_draws_total.load(std::memory_order_relaxed);
+  Clock::time_point start = On() ? Clock::now() : Clock::time_point{};
+  ~Me3StaticPrepassOther() {
+    if (On()) Me3StaticPrepassOtherTime(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count(),
+                                       g_me2_draws_total.load(std::memory_order_relaxed) - draws);
+  }
+};
+void Me3StaticPrepassMesh(uint32_t policy, uint32_t mesh, uint32_t pass);
 REX_HOOK_RAW(sub_82A11760) {
+  if (Counting()) return Me3StaticLinksList(ctx, base, 0, __imp__sub_82A11760);
+  if (!On() && Me3StaticPrepassList(ctx, base, __imp__sub_82A11760)) return;
+  Me3StaticPrepassOther other;  // times the list as it is without it
   if (!On() && Me3PrepassBatchList(ctx, base)) return;
   DrawList(ctx, base, 2, __imp__sub_82A11760, 0x50);
 }
 REX_EXTERN(__imp__sub_82A11980);
-REX_HOOK_RAW(sub_82A11980) { DrawList(ctx, base, 3, __imp__sub_82A11980, 0x58); }
+REX_HOOK_RAW(sub_82A11980) {
+  if (Counting()) return Me3StaticLinksList(ctx, base, 1, __imp__sub_82A11980);
+  DrawList(ctx, base, 3, __imp__sub_82A11980, 0x58);
+}
 
 namespace {
 // A link's shared setup: its setter calls are not the first mesh's.
@@ -652,16 +733,25 @@ void CheckWalk(int variant, uint32_t mesh) {
 }
 }  // namespace
 REX_EXTERN(__imp__sub_829C5088);
-REX_HOOK_RAW(sub_829C5088) { SetupLink(ctx, base, 2, __imp__sub_829C5088); }
+REX_HOOK_RAW(sub_829C5088) {
+  if (Links()) return Me3StaticLinksSetup(ctx, base, __imp__sub_829C5088);
+  SetupLink(ctx, base, 2, __imp__sub_829C5088); }
 REX_EXTERN(__imp__sub_829C4D10);
-REX_HOOK_RAW(sub_829C4D10) { SetupLink(ctx, base, 3, __imp__sub_829C4D10); }
+REX_HOOK_RAW(sub_829C4D10) {
+  if (Links()) return Me3StaticLinksSetup(ctx, base, __imp__sub_829C4D10);
+  SetupLink(ctx, base, 3, __imp__sub_829C4D10); }
 REX_EXTERN(__imp__sub_829C5A40);
 REX_HOOK_RAW(sub_829C5A40) {  // (policy, view, mesh, pass)
+  if (Links()) Me3StaticLinksMesh(ctx.r5.u32);
+  if (Me3StaticPrepassChecking()) [[unlikely]] Me3StaticPrepassMesh(ctx.r3.u32, ctx.r5.u32, ctx.r6.u32);
+  if (g_me3_static_base_checking) [[unlikely]] Me3StaticBaseMesh(ctx.r3.u32, ctx.r5.u32);
+  if (g_me3_static_light_checking) [[unlikely]] Me3StaticLightMesh(ctx.r3.u32, ctx.r5.u32);
   CheckWalk(2, ctx.r5.u32);
   __imp__sub_829C5A40(ctx, base);
 }
 REX_EXTERN(__imp__sub_829C4F48);
 REX_HOOK_RAW(sub_829C4F48) {  // (policy, view, primitive, mesh, pass)
+  if (Links()) Me3StaticLinksMesh(ctx.r6.u32);
   CheckWalk(3, ctx.r6.u32);
   __imp__sub_829C4F48(ctx, base);
 }

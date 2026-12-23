@@ -2333,13 +2333,35 @@ REX_HOOK_RAW(sub_82AC4AF0) {
 // active for the tests of this call only.
 bool Me3UmbraReadSkipped() { return t_skip.reading; }
 
+// ME3 (2026-12-23): me3_own_visibility.cpp, a count beside this search (off: one test of a flag)
+bool Me3OwnVisOn();
+bool Me3OwnVisBegin(const uint8_t* base, uint32_t commander);
+void Me3OwnVisEnd(PPCContext& ctx, uint8_t* base);
+bool Me3OwnVisLiveOn();  // me3_own_visibility: our search instead of this one
+bool Me3OwnVisLive(PPCContext& ctx, uint8_t* base);
+void Me3OwnVisUmbraRan(const uint8_t* base, uint32_t commander, uint64_t us);
+
 REX_EXTERN(__imp__sub_82FF46B0);
 REX_HOOK_RAW(sub_82FF46B0) {
+  const bool live = Me3OwnVisLiveOn();
+  if (live && !Mode() && Me3OwnVisLive(ctx, base)) return;
+  struct OwnVis {
+    PPCContext& ctx;
+    uint8_t* base;
+    const bool on;
+    ~OwnVis() {
+      if (on) Me3OwnVisEnd(ctx, base);
+    }
+  } const own_vis{ctx, base, Me3OwnVisOn() && Me3OwnVisBegin(base, ctx.r4.u32)};
   const ViewModeLatch view_mode;  // ME3 (2026-12-18): one mode for the whole view (A/B 207)
   if (!Mode()) {
     RestoreSkip restore;
     t_skip = {Me3SkipUmbraView() ? ctx.r4.u32 : 0u};
+    const uint32_t commander = ctx.r4.u32;
+    const auto start = live ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     __imp__sub_82FF46B0(ctx, base);
+    if (live)
+      Me3OwnVisUmbraRan(base, commander, uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count()));
     return;
   }
   NoteThread(base, kSitePerView);

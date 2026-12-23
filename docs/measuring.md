@@ -51,7 +51,17 @@ medians: differences of a few tenths of a millisecond are noise. Remove the line
 | 227, 228, 229, 231 | `me3_native_setters`, `me3_ring_relaxed_wake`, `me3_constants_skip_same`, `me3_blocks_skip_same` |
 | 232, 233, 234 | `me3_native_mesh_params`, `me3_native_umbra_tests`, `me3_native_material` |
 | 225, 237 | nearly all of the above together; 232 - 235 together |
+| 238, 239, 248 | `me3_object_table`, `me3_own_visibility`, `me3_own_visibility_new_max` |
+| 240, 241, 242, 247 | `me3_static_prepass`, `me3_static_base`, `me3_static_light`, `me3_static_helper`; 252 = all four |
+| 243, 244, 245, 249, 250 | `me3_particles_live_copy`, `me3_particles_parallel`, `_pack`, `me3_particle_verts`, `me3_texture_update`; 253 = all five |
+| 255 | `me3_occlusion_no_wait`; 251 = 238 - 250 and 255 together |
+| 256 - 260 | `me3_particles_check_cache`, `me3_anim_unseen_half`, `me3_anim_small_half`, `me3_byte_loops`, `me3_script_native`; 261 = all five |
+| 263 | `me3_sound_native` |
+| 265, 266, 268 | `me3_own_visibility_doors`, `me3_own_visibility_quick`, `me3_own_visibility_lead`; 267 = all three |
 | 236 | a sweep: 237, 235, 234, 232, 233 in turn, 40 s each (a round takes 200 s) |
+
+254 (a sweep of 251, 239, 252, 247, 255 and 238, about 3.3 minutes a round), 262 (261) and 264 (263) also log `[me3-ab]`
+lines with the CPU time of the game's own threads. These show a gain even where the frame cap hides it.
 
 The names are in `AbName()` in `app/src/renut_engine/gpu/banjo_renut_tuning.cpp`.
 
@@ -61,12 +71,19 @@ The names are in `AbName()` in `app/src/renut_engine/gpu/banjo_renut_tuning.cpp`
 came for 700 ms. Nothing is sampled in normal play. Do not combine it with `switch_profile_stacks` when a freeze is
 what you are after.
 
+## Hitches
+
+`me3_hitch_ms = 100` logs every frame of 100 ms or more with what each thread was doing (`[hitch]`), and long waits for
+textures (`[tex-wait]`). `me3_frame_trace = 30` logs the frame time and draws of every 30 frames (`[trace]`).
+
 ## Checking a change on PC
 
 Speed is measured on the console; the PC build checks that a change is **correct**. A check mode runs the game's code
 next to the new code and counts the differences, which must be 0: `me3_prepass_batch_check`, `me3_base_batch_check`,
 `me3_light_lists_check`, `me3_native_setters_check`, `me3_native_mesh_params_check`, `me3_native_material_check`,
-`me3_native_umbra_tests_check`, `me3_umbra_shapes_check`. They are slow: use them for this only.
+`me3_native_umbra_tests_check`, `me3_umbra_shapes_check`, `me3_object_table_check`, `me3_static_prepass_check`,
+`me3_static_base_check`, `me3_static_light_check`, `me3_static_helper_check`, `me3_particles_live_copy_check`,
+`me3_particle_verts_check`, `me3_particles_check_verify`, `me3_texture_update_check`, `me3_sound_native = 2`. They are slow: use them for this only.
 
 `tools/me3/smoke/` runs the PC build (`out\pc\sa2.exe`) by itself, muted, with its own empty user data, so your
 careers are not touched. Runs land in `out\validation\`.
@@ -77,6 +94,11 @@ powershell -File tools\me3\smoke\newgame.ps1 -ExtraArguments '--me3_base_batch=t
 # Resume a copy of one save and stand still
 powershell -File tools\me3\smoke\resume.ps1 -Save <...\career\Save_0006.xbsav>
 ```
+
+`-Slot 1`, `-Slot 2`, `-Slot 3` run up to three of these side by side.
+
+`tools\me3\renderdoc_save.ps1 -Name london -Save <...>` starts the game under RenderDoc from a copy of a save, for you to
+play: F12 captures into `out\pc\captures\`. `renderdoc_long.ps1` does the same for long sessions with the hitch logs on.
 
 | Tool | |
 | :--- | :--- |

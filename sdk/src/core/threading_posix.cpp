@@ -129,7 +129,29 @@ REXCVAR_DEFINE_BOOL(thread_mutant_release_lockfree, true, "Threading",
                     "the mutex at every release, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// ME3 (2026-12-23): in fights the game thread spent ~2.3 % of its time (console profile b87_fight_1223) in the kernel, waiting
+// for the mutex of an event it sets, which another thread holds only while it tests the event or goes to sleep on it.
+REXCVAR_DEFINE_INT32(thread_event_set_spin, 0, "Threading",
+                     "Setting an event: how many times to try its mutex again before the thread sleeps in the kernel for it "
+                     "(0 = none, as before; 100 is about a microsecond or two). Read at the first signal")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
+std::atomic<int64_t> g_event_set_spin{std::numeric_limits<int64_t>::min()};
+// The mutex of an event that is being set. The same lock in the end; only the first tries do not sleep.
+inline void LockForSet(std::mutex& m) {
+  const int32_t spin = ::rex::LatchedInt(g_event_set_spin, [] { return int32_t(REXCVAR_GET(thread_event_set_spin)); });
+  for (int32_t i = 0; i < spin; ++i) {
+    if (m.try_lock()) return;
+#if defined(__aarch64__)
+    __asm__ volatile("yield");
+#elif defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
+  }
+  m.lock();
+}
+
 // Ports 192 and 146: the keys latched in a byte (-1: not read yet), not function-local statics (a guard's load-acquire
 // on every release and wait). Every thread latches the same value (the cvar is read once the config is loaded).
 std::atomic<int8_t> g_semaphore_wake_one{-1};
@@ -783,7 +805,8 @@ class PosixCondition<Event> : public PosixConditionBase {
   bool Signal() override {
     uint32_t waiters;
     {
-      auto lock = std::unique_lock<std::mutex>(mutex_);
+      LockForSet(mutex_);
+      std::unique_lock<std::mutex> lock(mutex_, std::adopt_lock);
       signal_ = true;
       waiters = cond_waiters_;
     }

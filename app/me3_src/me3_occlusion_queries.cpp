@@ -114,6 +114,15 @@ REXCVAR_DEFINE_BOOL(me3_occlusion_queries_nowait_shadows, false, "ME3/Occlusion"
                     "A late shadow occlusion read (sub_82A05438) answers 'hidden' at once when the previous frame's "
                     "issue found the shadow hidden (a shadow coming into view can show a frame late). Off: waits")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ME3 (2026-12-23, console run B85: with 238-250 on UE3's render thread runs up to 8.3 ms a frame into last frame's
+// answers, one spinning wait a frame, and stands there until our draw thread and the GPU have caught up). A late answer is
+// taken from what is known of the same OBJECT (the game's own history key: view state + primitive; view state + primitive +
+// light for a shadow), never from the query handle: ME2's me2_occlusion_previous did that, the handles are pooled, and
+// objects vanished with other objects' answers.
+REXCVAR_DEFINE_BOOL(me3_occlusion_no_wait, false, "ME3/Occlusion",
+                    "UE3's per-object and shadow occlusion reads never wait for the GPU: a late answer is the object's last "
+                    "known one ('hidden' only when known twice, at most 4 frames old, with the camera nearly still and no cut "
+                    "since; otherwise drawn). A/B 255");
 // ME2 (2026-10-31): the guest's sample count is the host's times guest pixels / host pixels (UE3 scales a lens flare by
 // its source's count: a partly hidden flare came out too bright at 480p with a fixed factor).
 REXCVAR_DEFINE_INT32(me3_occlusion_queries_scale, 0, "ME3/Occlusion",
@@ -586,6 +595,103 @@ bool PreviousCount(uint64_t seq, uint32_t& count) {
   return true;
 }
 
+// ---- me3_occlusion_no_wait (ME3 2026-12-23) -----------------------------------------------------------------------
+// What is known of each object the game asks about. UE3's render thread only (another thread's reads keep the wait).
+struct ObjectKey {
+  uint32_t a = 0, b = 0, c = 0;
+  bool operator==(const ObjectKey& o) const { return a == o.a && b == o.b && c == o.c; }
+};
+struct ObjectKeyHash {
+  size_t operator()(const ObjectKey& k) const {
+    uint64_t h = (uint64_t(k.a) << 32 | k.b) * 0x9E3779B97F4A7C15ull;
+    h = (h ^ (h >> 29) ^ k.c) * 0xBF58476D1CE4E5B9ull;
+    return size_t(h ^ (h >> 32));
+  }
+};
+struct ObjectSeen {
+  struct Pending { uint64_t seq = 0; uint8_t given = 0; };  // given: 1 hidden, 2 visible
+  Pending pending[4];        // the last issues answered without their counts (the GPU can be more than a frame behind)
+  uint64_t issue_frame = 0;  // of the last known count
+  uint64_t read_frame = 0;
+  uint32_t count = 0;
+  uint8_t zeros = 0;  // known zero counts in a row
+  bool known = false;
+};
+std::unordered_map<ObjectKey, ObjectSeen, ObjectKeyHash> g_objects;
+thread_local ObjectKey t_object;  // the object of the read now running (the reader hooks); a = 0: none
+std::atomic<uint64_t> st_nw_visible{0}, st_nw_hidden{0}, st_nw_drawn{0};  // late answers: known visible / hidden / not known: drawn
+std::atomic<uint64_t> st_nw_check[2][2];  // [given visible][the GPU's count > 0], when it came
+std::atomic<uint64_t> st_nw_unchecked{0};
+
+bool CameraNear(uint64_t then, uint64_t now, float rot, float move);
+extern std::atomic<uint64_t> g_cut_frame;  // below
+
+void ObjectKnown(ObjectSeen& o, uint32_t count, uint64_t issue_frame) {
+  if (o.known && issue_frame <= o.issue_frame) return;  // read twice in a frame
+  o.known = true;
+  o.issue_frame = issue_frame;
+  o.count = count;
+  o.zeros = count ? 0 : uint8_t(std::min<int>(o.zeros + 1, 100));
+}
+
+ObjectSeen* ObjectOfRead(int tag) {
+  static const bool on = REXCVAR_GET(me3_occlusion_no_wait);
+  if (!on || tag == kTagUmbra || !t_object.a) return nullptr;
+  static const std::thread::id owner = std::this_thread::get_id();
+  if (std::this_thread::get_id() != owner) return nullptr;
+  const uint64_t now = g_sa2_game_frames.load(std::memory_order_relaxed);
+  if (g_objects.size() > 8192) {
+    for (auto it = g_objects.begin(); it != g_objects.end();)
+      it = now - it->second.read_frame > 120 ? g_objects.erase(it) : std::next(it);
+    if (g_objects.size() > 8192) g_objects.clear();
+  }
+  ObjectSeen& o = g_objects[t_object];
+  o.read_frame = now;
+  return &o;
+}
+
+// The answer for a read whose count ('seq') is not there yet.
+uint32_t LateAnswer(ObjectSeen& o, uint64_t seq, int tag, int& outcome) {
+  // Oldest first: ObjectKnown takes only newer frames, and zeros count in order.
+  ObjectSeen::Pending* slot = nullptr;
+  for (;;) {
+    ObjectSeen::Pending* oldest = nullptr;
+    for (ObjectSeen::Pending& p : o.pending)
+      if (p.seq && p.seq != seq && (!oldest || p.seq < oldest->seq)) oldest = &p;
+    if (!oldest) break;
+    const uint64_t frame = g_records[oldest->seq & (kRecords - 1)].frame.load(std::memory_order_relaxed);
+    uint32_t count = 0;
+    if (!PreviousCount(oldest->seq, count)) break;  // the later ones are not there either
+    ObjectKnown(o, count, frame);
+    st_nw_check[oldest->given == 2][count != 0].fetch_add(1, std::memory_order_relaxed);
+    oldest->seq = 0;
+  }
+  for (ObjectSeen::Pending& p : o.pending) {
+    if (p.seq == seq) { slot = &p; break; }
+    if (!slot || p.seq < slot->seq) slot = &p;  // a free one (0) or the oldest
+  }
+  if (slot->seq && slot->seq != seq) st_nw_unchecked.fetch_add(1, std::memory_order_relaxed);
+  slot->seq = seq;
+  const uint64_t now = g_sa2_game_frames.load(std::memory_order_relaxed);
+  const bool fresh = o.known && now - o.issue_frame <= 4;
+  if (fresh && !o.count && o.zeros >= 2 && g_cut_frame.load(std::memory_order_relaxed) <= o.issue_frame &&
+      CameraNear(o.issue_frame, now, 0.1f, 100.0f)) {
+    slot->given = 1;
+    outcome = kOutZero;
+    st_nw_hidden.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  slot->given = 2;
+  outcome = kOutNonzero;
+  if (fresh && o.count) {
+    st_nw_visible.fetch_add(1, std::memory_order_relaxed);
+    return o.count;
+  }
+  st_nw_drawn.fetch_add(1, std::memory_order_relaxed);
+  // One sample: drawn, but a lens flare (scaled by its source's share of the screen) does not flash.
+  return tag == kTagShadow ? kVisible : 1u;
+}
+
 // The guest count for the latest issue of 'query', or kVisible when it cannot be answered from the GPU. A query of the
 // frame being built is never waited for; an earlier frame's up to wait_us (unless me3_occlusion_queries_nowait_*
 // answers it from the previous frame's issue first).
@@ -601,6 +707,7 @@ uint32_t Answer(uint32_t query, int tag, int32_t wait_us, int& outcome, uint64_t
   plume::RenderQueryPool* pool = g_pool.load(std::memory_order_acquire);
   const uint64_t age = g_sa2_game_frames.load(std::memory_order_relaxed) - r.frame.load(std::memory_order_relaxed);
   const uint32_t age_slot = uint32_t(std::min<uint64_t>(age, 3));
+  ObjectSeen* const object = ObjectOfRead(tag);  // ME3 (2026-12-23, me3_occlusion_no_wait)
   std::chrono::steady_clock::time_point start{};
   bool waiting = false;
   int where = 0;  // ME3 (2026-12-14): the query's place when the wait began (st_wait_where)
@@ -643,6 +750,10 @@ uint32_t Answer(uint32_t query, int tag, int32_t wait_us, int& outcome, uint64_t
                                  std::chrono::steady_clock::now() - start).count()));
         const uint32_t guest = GuestCount(sum);
         outcome = guest ? kOutNonzero : kOutZero;
+        if (object) {
+          ObjectKnown(*object, guest, r.frame.load(std::memory_order_relaxed));
+          for (ObjectSeen::Pending& p : object->pending) p.seq = 0;
+        }
         if (!g_first_logged[tag][guest ? 1 : 0].exchange(true, std::memory_order_relaxed))
           REXLOG_INFO("[me3-queries] first real GPU count {} for reader {}: {} (host samples {} in {} host draws, "
                       "query {:08X}, age {} frames)",
@@ -654,6 +765,7 @@ uint32_t Answer(uint32_t query, int tag, int32_t wait_us, int& outcome, uint64_t
       outcome = age == 0 ? kOutLateSame : kOutLate;
       return kVisible;
     }
+    if (object && !waiting && banjo::renut_gpu::Me3AbTargetOn(255)) return LateAnswer(*object, seq, tag, outcome);
     // ME3 (2026-12-13, me3_occlusion_queries_nowait_*): before the first wait, the previous frame's answer.
     if (!waiting) {
       static const bool nowait_visible = REXCVAR_GET(me3_occlusion_queries_nowait_visible);
@@ -2108,6 +2220,12 @@ void MaybeReport() {
                           double(us[1]) / 1000.0, n[2], double(us[2]) / 1000.0);
   }
   REXLOG_INFO("[me3-queries-wait] {} s: {}(the wait's start: where the query was)", now - prev, halves);
+  const uint64_t nw[3] = {st_nw_visible.exchange(0), st_nw_hidden.exchange(0), st_nw_drawn.exchange(0)};
+  if (nw[0] | nw[1] | nw[2])
+    REXLOG_INFO("[occlusion-no-wait] {} s, {} frames: late answers: known visible {}, known hidden {}, not known (drawn) {}; "
+                "against the count that came: hidden was right {}, WRONG {}; drawn was right {}, for nothing {}; not checked {}",
+                now - prev, frames_in, nw[0], nw[1], nw[2], st_nw_check[0][0].exchange(0), st_nw_check[0][1].exchange(0),
+                st_nw_check[1][1].exchange(0), st_nw_check[1][0].exchange(0), st_nw_unchecked.exchange(0));
   LatentReport(now - prev);  // ME3 (2026-12-22, me3_umbra_latent)
 }
 
@@ -2212,6 +2330,31 @@ uint64_t Me3QueryIssue(uint32_t query) {
   return NewIssue(query);
 }
 bool Me3QueryCount(uint64_t seq, uint32_t& count) { return PreviousCount(seq, count); }
+// ME3 (2026-12-23): for me3_own_visibility.cpp: tests of no guest query, and the camera rules' view history.
+uint64_t Me3OwnVisIssue() {
+  const uint64_t seq = g_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  Record& r = g_records[seq & (kRecords - 1)];
+  r.state.store(kOpen, std::memory_order_relaxed);
+  r.count.store(0, std::memory_order_relaxed);
+  r.frame.store(g_sa2_game_frames.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  r.seq.store(seq, std::memory_order_release);
+  return seq;
+}
+bool Me3OwnVisMainView(const uint8_t* base, uint32_t view) {
+  if (!LatentActive() || g_lat_view_latest != g_sa2_game_frames.load(std::memory_order_relaxed)) return false;
+  const float area = LoadF(base, view + 0x3C) * LoadF(base, view + 0x40);
+  return std::isfinite(area) && area > 0.0f && area >= 0.5f * g_main_area;
+}
+bool Me3OwnVisCamera(uint64_t then, uint64_t now, float& rot, float& move) {
+  const LatViewAt* a = LatViewEntry(then);
+  return a && a->epoch == g_view_history.epoch && CameraDelta(then, now, rot, move);
+}
+bool Me3OwnVisOnScreen(const float lo[3], const float hi[3], uint64_t frame) {
+  Me2OcclusionBounds b;
+  std::copy(lo, lo + 3, b.lo);
+  std::copy(hi, hi + 3, b.hi);
+  return BoxOnScreenAt(b, frame);
+}
 #endif
 
 REX_EXTERN(__imp__sub_82E81F80);
@@ -2315,17 +2458,22 @@ extern "C" bool Me3OcclusionGetData(PPCContext& ctx, uint8_t* base) {
 
 // ME3 (2026-12-13, occlusion queries port): the readers' tags (statistics, and which reads the cut override and the
 // wait apply to). ME2's ME2_OCCLUSION_READER.
-#define ME3_OCCLUSION_READER(addr, tag)       \
+// 'object' = what the game keeps its own answer by: 82A12140 [[r4]+8] in the view state's history (r3+0x6B0), 82807130 [r4],
+// 82A05438 the pair r4, r5 in r3+0x24 (me3_occlusion_no_wait).
+#define ME3_OCCLUSION_READER(addr, tag, ...)  \
   REX_EXTERN(__imp__sub_##addr);              \
   REX_HOOK_RAW(sub_##addr) {                  \
     const int saved = t_tag;                  \
+    const ObjectKey saved_object = t_object;  \
     t_tag = tag;                              \
+    t_object = ObjectKey __VA_ARGS__;         \
     __imp__sub_##addr(ctx, base);             \
     t_tag = saved;                            \
+    t_object = saved_object;                  \
   }
-ME3_OCCLUSION_READER(82A12140, kTagPrim)    // per-primitive occlusion read (ME2 sub_82696410, tag 2); high
-ME3_OCCLUSION_READER(82807130, kTagPrim2)   // ME3's second per-primitive reader (no ME2 counterpart); medium
-ME3_OCCLUSION_READER(82A05438, kTagShadow)  // shadow occlusion read (ME2 sub_82696780 + sub_826A7690, tags 3/4); high
+ME3_OCCLUSION_READER(82A12140, kTagPrim, {ctx.r3.u32, LoadBE(base, LoadBE(base, ctx.r4.u32) + 8), 0u})    // per-primitive occlusion read (ME2 sub_82696410, tag 2); high
+ME3_OCCLUSION_READER(82807130, kTagPrim2, {ctx.r3.u32, LoadBE(base, ctx.r4.u32), 0u})   // ME3's second per-primitive reader (no ME2 counterpart); medium
+ME3_OCCLUSION_READER(82A05438, kTagShadow, {ctx.r3.u32, ctx.r4.u32, ctx.r5.u32 ^ 0x80000000u})  // shadow occlusion read (ME2 sub_82696780 + sub_826A7690, tags 3/4); high
 #undef ME3_OCCLUSION_READER
 
 // ME3 (2026-12-13, occlusion queries port): InitViews (r3 = FSceneRenderer; ME2 sub_8269B220, which ME2 only counted).

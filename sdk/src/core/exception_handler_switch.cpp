@@ -799,6 +799,7 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
    * Now it asks once, at the top, and the common case (reading from a watched page) is resolved right
    * there with the shadow. Two remain: the query and the shadow.
    */
+  bool unmapped_hole = false;
   if (data_abort && in_window) {
     size_t long_value = 0x1000;
     RexGmAccess access = REX_GM_NONE;
@@ -820,6 +821,15 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
     if (RexGmFaultIn(far)) {
       RexSwitchPerfCount(18);
       RexResumeFromException(ctx);
+    }
+
+    /* (2b) ME3 (2026-12-23, switch_map_fallback): a page the kernel refuses to map. Retrying would never end. */
+    if (has_permission && access == REX_GM_WRITE && RexGmHoleAt(far)) {
+      if (EmulateViaShadow(ctx)) {
+        RexGmNoteHoleAccess();
+        RexResumeFromException(ctx);
+      }
+      unmapped_hole = true;
     }
 
     /*
@@ -897,7 +907,7 @@ void WriteBack(const Exception& ex, const HostThreadContext& tc, ThreadException
         const bool ok = RexGmQueryProtect(reinterpret_cast<uint8_t*>(far), &len, &a);
         // A read can be retried on REX_GM_READ: it will fault again, but it will land
         // in step 1 and be emulated. A write needs WRITE.
-        const bool retryable = ok && (is_write ? a == REX_GM_WRITE : a != REX_GM_NONE);
+        const bool retryable = ok && !unmapped_hole && (is_write ? a == REX_GM_WRITE : a != REX_GM_NONE);
         if (!retryable) {
           if (EmulateViaShadow(ctx)) {
             RexSwitchPerfCount(3);

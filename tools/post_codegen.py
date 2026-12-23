@@ -203,7 +203,10 @@ def main():
         # watch_marks.py (REX_GUEST_CAS_W is left as it is). Takes itself out first, so a rerun is idempotent.
         run(tool('interlocked.py'), '--gen', os.path.join(gen, 'default'))
         run(tool('me3/copy_loops.py'), '--gen', os.path.join(gen, 'default'))
+        run(tool('me3/byte_loops.py'), '--gen', os.path.join(gen, 'default'))
         run(tool('me3/stack_vectors.py'), '--gen', os.path.join(gen, 'default'))
+        run(tool('me3/sound_scalar.py'), '--gen', os.path.join(gen, 'default'))
+        run(tool('me3/split_particle_tick.py'), '--gen', os.path.join(gen, 'default'))
     if scratch:
         print(f'post_codegen: {flavor} codegen steps done on {gen}')
         return

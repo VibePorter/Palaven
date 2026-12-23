@@ -85,10 +85,11 @@ std::atomic<uint64_t> g_ro_mismatches{0};
 std::atomic<uint64_t> g_promoted_mismatches{0};
 
 // One call site: (function address << 32) | ordinal. Up to four targets are told apart; the rest is "other".
+constexpr int kCensusTargets = 48;  // was 4; ME3 (2026-12-23): the script interpreter's sites have dozens
 struct Site {
   uint64_t total = 0;
-  uint32_t target[4] = {};
-  uint64_t count[4] = {};
+  uint32_t target[kCensusTargets] = {};
+  uint64_t count[kCensusTargets] = {};
   uint64_t other = 0;
 };
 constexpr size_t kStripes = 64;
@@ -124,7 +125,7 @@ extern "C" void RexIndirectCensus(unsigned function, unsigned site, unsigned tar
   std::lock_guard<std::mutex> lock(stripe.mutex);
   Site& s = stripe.sites[key];
   ++s.total;
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < kCensusTargets; ++i) {
     if (s.target[i] == target || s.count[i] == 0) {
       s.target[i] = target;
       ++s.count[i];
@@ -183,7 +184,7 @@ void CodegenChecksReport(int seconds) {
   uint64_t calls = 0, single = 0, single_calls = 0, top_calls = 0;
   for (const Row& r : rows) {
     calls += r.site.total;
-    const uint64_t top = *std::max_element(r.site.count, r.site.count + 4);
+    const uint64_t top = *std::max_element(r.site.count, r.site.count + kCensusTargets);
     top_calls += top;
     if (top == r.site.total) {
       ++single;
@@ -204,7 +205,7 @@ void CodegenChecksReport(int seconds) {
     for (const Row& r : rows) {
       std::fprintf(f, "%08X %u %llu", unsigned(r.key >> 32), unsigned(r.key & 0xFFFFFFFFu),
                    static_cast<unsigned long long>(r.site.total));
-      for (int i = 0; i < 4; ++i) {
+      for (int i = 0; i < kCensusTargets; ++i) {
         if (r.site.count[i]) {
           std::fprintf(f, " %08X:%llu", r.site.target[i], static_cast<unsigned long long>(r.site.count[i]));
         }

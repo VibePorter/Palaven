@@ -81,6 +81,8 @@ size_t RexGmCommittedBytes(void);
 size_t RexGmMappedBytes(void);
 /* 0 = untested, 1 = permissions (watched pages readable), 2 = unmapping. */
 int RexGmProtectionMode(void);
+/* ME3 (2026-12-23): refused maps of game memory (switch_map_fallback); false if there were none. */
+bool RexGmFallbackReport(char* out, size_t size);
 Result __real_threadCreate(Thread* t, ThreadFunc entry, void* arg, void* stack_mem,
                            size_t stack_sz, int prio, int cpuid);
 Result __real_threadClose(Thread* t);
@@ -592,6 +594,10 @@ void Report(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounterCount],
                                               : "untested"),
                 double(counters_now[20] - counters_last[20]) / seconds,
                 double(counters_now[19] - counters_last[19]) / seconds);
+  {
+    static char fallback[1400];  // only this thread writes reports
+    if (RexGmFallbackReport(fallback, sizeof(fallback))) std::fprintf(f, "     %s\n", fallback);
+  }
   // Work the game sends to the GPU, per presented frame. One screen is
   // 1280x720 = 921,600 pixels.
   const auto delta = [&](unsigned id) { return double(counters_now[id] - counters_last[id]); };

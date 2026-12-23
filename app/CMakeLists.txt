@@ -281,13 +281,46 @@ if(MGR_RENUT_RENDERER)
                 me3_src/me3_shader_origin.cpp
                 # ME3 (2026-12-22): static base-pass draws from a worker, step 1 (compare mode; me3_static_replay_compare).
                 me3_src/me3_static_replay.cpp
+                # ME3 (2026-12-23): static world renderer, stage 0: how much of the link setups replays (me3_static_links_count).
+                me3_src/me3_static_links.cpp
                 # ME3 (2026-12-22): static prepass meshes drawn in groups (me3_prepass_batch).
                 me3_src/me3_prepass_batch.cpp
+                # ME3 (2026-12-23): static world renderer, stage 2: the depth prepass by our own code (me3_static_prepass).
+                me3_src/me3_static_prepass.cpp
+                # ME3 (2026-12-23): ... stage 3: the main colour pass by our own code (me3_static_base).
+                me3_src/me3_static_base.cpp
+                # ME3 (2026-12-23): stage 4: the sunlight pass by our own code (me3_static_light).
+                me3_src/me3_static_light.cpp
+                # ME3 (2026-12-23): diagnostic: could another core make the static lists (me3_static_ahead_check).
+                me3_src/me3_static_ahead.cpp
+                # ME3 (2026-12-23): the static lists made by a helper thread (me3_static_helper).
+                me3_src/me3_static_helper.cpp
+                me3_src/me3_static_helper_lists.cpp
+                # ME3 (2026-12-23): what the object updates cost, by visibility (diagnostic, me3_tick_census).
+                me3_src/me3_anim_rate.cpp
+                me3_src/me3_script.cpp
+                me3_src/me3_sound.cpp
+                me3_src/me3_tick_census.cpp
+                # ME3 (2026-12-23): what the long frames are made of (diagnostic, me3_hitch_ms).
+                me3_src/me3_hitches.cpp
+                # ME3 (2026-12-23): only the live particles are copied for the renderer (me3_particles_live_copy).
+                me3_src/me3_particles.cpp
+                # ME3 (2026-12-23): particle effects updated on two cores (me3_particles_parallel).
+                me3_src/me3_particles_parallel.cpp
+                # ME3 (2026-12-23): sprite vertices by our own code (me3_particle_verts).
+                me3_src/me3_particle_verts.cpp
+                # ME3 (2026-12-23): the texture streaming update without its wait (me3_texture_update).
+                me3_src/me3_texture_update.cpp
+                me3_src/me3_ab_cpu.cpp
                 # ME3 (2026-12-22): the main colour pass the same way (me3_base_batch).
                 me3_src/me3_base_batch.cpp
                 # ME3 (2026-12-22): the light passes and shadow depth maps (me3_light_shadow_count).
                 me3_src/me3_light_shadow_batch.cpp
                 me3_src/me3_light_lists.cpp
+                # ME3 (2026-12-23): own object preparation, me3_object_table (off) and its check.
+                me3_src/me3_object_table.cpp
+                # ME3 (2026-12-23): our own visibility search counted beside Umbra (me3_own_visibility_check, off).
+                me3_src/me3_own_visibility.cpp
                 me3_src/me3_native_setters.cpp
                 me3_src/me3_native_mesh_params.cpp
                 me3_src/me3_native_umbra_tests.cpp

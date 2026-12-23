@@ -70,9 +70,81 @@ me3_hide_communicating = true
 
 ### Experimental performance
 
-Newer work, mostly for UE3's render thread. It is **off by default** (`me3_game_aa`: the game's own setting) while it
-is being tested on the console. The gains are from one place, standing still in the Earth prologue on a handheld
-console; expect less from the Umbra settings while the camera moves.
+Newer work, for UE3's render thread and the game thread. It is **off by default** (`me3_game_aa`: the game's own
+setting) while it is being tested on the console. The gains are from a handheld console: the first two tables from one
+place, standing still in the Earth prologue, the third from one big fight. Gains do not simply add up.
+
+Together, the second table took that place from 26.2 to 38.0 fps, and the third the fight from 27.7 to 31.3 fps.
+
+#### All of it, to paste
+
+The settings of the builds in the README's tables (B87 / B88), plus B89's sound loops and the newer popping settings (tried on the PC only). For the Switch; leave them out in
+Ryujinx. If something looks or sounds wrong, switch parts off one at a time. The tests also ran with
+`me3_motion_blur = false` and the 3D scene at 360p (`sa2_render_height_handheld`).
+
+```toml
+# Hidden objects: Umbra answers from earlier frames, then our own search
+me3_umbra_latent = 2
+me3_umbra_shapes = 2
+me3_umbra_shapes_age = 40
+me3_umbra_retest_frames = 8
+me3_umbra_retest_occluded = 4
+me3_own_visibility = true
+me3_own_visibility_new_max = 100
+me3_own_visibility_new_area = 1.0
+# Less popping behind doors and on turns: good on the PC, cost on the console not measured yet
+me3_own_visibility_doors = true
+me3_own_visibility_quick = true
+me3_own_visibility_lead = 8
+me3_own_visibility_retest_moving = 2
+me3_occlusion_no_wait = true
+me3_prepass_umbra_cut = 20
+
+# Static world: grouping, native passes, lists made on another core
+me3_prepass_batch = true
+me3_base_batch = true
+me3_base_batch_textures = true
+me3_static_prepass = true
+me3_static_base = true
+me3_static_light = true
+me3_static_helper = true
+me3_static_helper_cores = "E:2"
+
+# Native render-thread functions
+me3_object_table = true
+me3_light_lists = true
+me3_native_setters = true
+me3_native_mesh_params = true
+me3_native_umbra_tests = true
+me3_native_material = true
+me3_constants_skip_same = true
+
+# Particles and texture streaming
+me3_particles_live_copy = true
+me3_particles_parallel = true
+me3_particles_parallel_pack = true
+me3_particles_parallel_cores = "A:3"
+me3_particle_verts = true
+me3_texture_update = true
+
+# Fights: particle checks, animation, scripts, sound
+me3_particles_check_cache = true
+me3_anim_unseen_half = true
+me3_anim_small_half = 0.2
+me3_byte_loops = true
+me3_script_native = 1
+me3_sound_native = 1
+
+# The game's own FXAA off (the port's stays on)
+me3_game_aa = 0
+
+# UE3's render thread alone on core 0. Needs the 4th core: use the NSP forwarder
+switch_guest_thread_cores = "824DFBB8:1:0,82BEC130:E:2,82F189E0:E:3,8332F5C8:E:2,83530898:E:2,82FF85F8:E:2,82FF85C0:E:2,8317D598:E:2,8365DBB8:E:2,824DF2C0:E:2,82E98820:E:2,82F423F8:E:2,82EE95C8:E:2,82E32CF8:E:2,82E384E0:E:2,8314B988:E:2"
+```
+
+What each one does:
+
+**Hidden objects, grouping, native setters**
 
 | Key | | Gain a frame |
 | :--- | :--- | :--- |
@@ -88,7 +160,43 @@ console; expect less from the Umbra settings while the camera moves.
 | `me3_constants_skip_same`, `me3_blocks_skip_same`, `me3_ring_relaxed_wake` | skip repeated constant uploads; a cheaper check before waking the renderer thread | none measurable |
 | `me3_game_aa` | `0` turns the game's own FXAA off (the port's, `me2_renut_fxaa`, stays) | 2.4 ms of GPU time |
 
-Do not use the Umbra settings in Ryujinx: it answers every occlusion query with 0 ([install.md](install.md)).
+**Own visibility, static renderer, particles**
+
+| Key | | Gain a frame |
+| :--- | :--- | :--- |
+| `me3_own_visibility` | the port's own search for visible objects instead of Umbra's; needs `me3_umbra_latent = 2` | 6.0 ms |
+| `me3_own_visibility_new_max`, `me3_own_visibility_new_area` | after a turn, how many unchecked objects are drawn at once (`100` and `1.0` were tested) | |
+| `me3_own_visibility_doors`, `me3_own_visibility_quick`, `me3_own_visibility_lead`, `me3_own_visibility_retest_moving` | less popping: draw what is behind a door as it opens, test the neighbours of an object that comes into view at once, look ahead while the camera moves (`8` frames), test hidden objects more often then (`2`) | costs more draws, most on fast turns; not measured on the console |
+| `me3_static_prepass`, `me3_static_base`, `me3_static_light` | static meshes drawn by native code: depth prepass, main colour, sunlight | 6.8 ms with the next row |
+| `me3_static_helper` | their lists made ahead on another core; needs the four settings above. `me3_static_helper_cores = "E:2"` | 1.9 ms of it |
+| `me3_occlusion_no_wait` | the game's own occlusion reads never wait for the GPU. An object can be missing for a frame | 2.7 ms |
+| `me3_object_table` | native per-object preparation | 0.5 ms |
+| `me3_particles_live_copy`, `me3_particles_parallel`, `me3_particles_parallel_pack`, `me3_particle_verts`, `me3_texture_update` | only live particles copied, effects updated and packed on two cores (`me3_particles_parallel_cores = "A:3"`), sprite vertices, texture streaming update without waiting | about 1.2 ms of the game thread, together |
+
+**Fights: the game thread**
+
+| Key | | Gain a frame |
+| :--- | :--- | :--- |
+| `me3_particles_check_cache` | the per-frame check of every effect remembers its answer | all five together: 3.3 ms of the game thread |
+| `me3_anim_unseen_half`, `me3_anim_small_half` | characters out of view, and very small ones (`0.2`), animated every other frame | |
+| `me3_byte_loops`, `me3_script_native` | the game's scripts: 8-byte reads in one go, a native interpreter (`1`) | |
+| `me3_sound_native` | the sound engine's mixer, pitch, filters, echo and limiter in native code (`1`) | the sound thread needs 23-24 % less CPU; no clear gain in fps |
+
+`switch_guest_thread_cores` places game threads on cores by hand; the tested builds keep UE3's render thread alone on
+core 0 (`"824DFBB8:1:0,82BEC130:E:2,82F189E0:E:3"` is the start of that list: thread entry, core mask, preferred core).
+
+Do not use the Umbra settings in Ryujinx: it answers every occlusion query with 0 ([install.md](install.md)). Own
+visibility and the static helper need them, so they stay off there too.
+
+### Hitches
+
+On by default on the Switch: new textures are uploaded over several frames, and pipelines are built ahead.
+
+| Key | |
+| :--- | :--- |
+| `me2_renut_upload_budget_kb` | texture upload per frame (`4096`; `0` = all at once). A new texture can be soft for a moment |
+| `me3_dksh_ram` | keep the compiled shaders in RAM, from `deko3d_shaders.pack` ([building.md](building.md#6-the-switch-nro-wsl)) |
+| `me3_pipeline_seed` | a list of pipelines to build ahead (`pipeline_seed.bin`) |
 
 ### The game's own graphics features
 

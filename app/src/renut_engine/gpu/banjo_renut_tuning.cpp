@@ -6,6 +6,9 @@
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/banjo_renut_record.h"
 #include "../../../me3_src/me3_copy_loops.h"
+#include "me3_src/me3_byte_loops.h"
+#include "me3_src/me3_sound.h"
+#include "../../../me3_src/me3_ab_cpu.h"
 #include "../../../me3_src/me3_stack_vectors.h"
 #if defined(PLUME_DEKO3D)
 #include "renut_engine/gpu/banjo_renut_deko3d.h"
@@ -432,6 +435,20 @@ REXCVAR_DEFINE_INT32(me3_prepass_umbra_cut, 0, "ME3", "Umbra prepass radius fact
 REXCVAR_DEFINE_BOOL(me3_occlusion_umbra_skip, false, "ME3", "Skip Umbra box batches and answer their reads visible");
 REXCVAR_DEFINE_BOOL(me3_ring_short_draw, false, "ME3", "Do not touch the second ring slot line for draws without query operations");
 REXCVAR_DEFINE_BOOL(me3_stack_vectors, false, "ME3", "TU6 Switch stack vector addressing");
+REXCVAR_DEFINE_BOOL(me3_byte_loops, false, "ME3",
+                    "ME3 (2026-12-23): the byte-by-byte copies of 8 bytes in the game code (the operands of the script "
+                    "interpreter) as one 8-byte load and store; same result (tools/me3/byte_loops.py; A/B 259)");
+REXCVAR_DEFINE_INT32(me3_script_native, 0, "ME3",
+                     "ME3 (2026-12-23): the script interpreter's common instructions, statement loop and function call "
+                     "in our own code (me3_script.cpp; A/B 260). 0 = the original, 1 = ours, 2 = ours, every expression "
+                     "without side effects compared with the original ([me3-script] lines, for tests), 3 = either at random, timed"
+                     " (for tests)")
+    .range(0, 3);
+REXCVAR_DEFINE_INT32(me3_sound_native, 0, "ME3",
+                     "ME3 (2026-12-23): the sound engine's hot loops (mixer, pitch, room echo, filters, limiter) in our own "
+                     "code (me3_sound.cpp; A/B 263). 0 = the original, 1 = ours, 2 = ours, every call compared with the "
+                     "original ([me3-sound] lines, for tests)")
+    .range(0, 2);
 REXCVAR_DEFINE_BOOL(me3_copy_locals, false, "ME3", "Switch TU6 rendering copy loops with local PPC registers");
 REXCVAR_DEFINE_INT32(banjo_renut_ab_target, 0, "Banjo",
                      "Renut's renderer, in-run A/B: 0 none; 1 banjo_renut_precise_barriers; 2 the render thread's pin "
@@ -471,11 +488,28 @@ REXCVAR_DEFINE_INT32(banjo_renut_ab_target, 0, "Banjo",
                      "222 me3_instancing (ME3 2026-12-22): copies of one mesh in the prepass groups in one draw call vs one each. "
                      "223 me3_instancing_base (ME3 2026-12-22): the same in the main colour pass (baked light per vertex). "
                      "224 rotates 225/208/211/222/219/220/223/212 with fixed five-second halves (ME3 2026-12-22, B81); 225 all of "
-                     "208, 211-223, 226-229, 231-235 together. 235 me3_base_batch_textures2. 237 is 232-235 together. 236 rotates 237/235/234/232/233, 40 s each. 232 me3_native_mesh_params. 233 me3_native_umbra_tests. 234 me3_native_material. 227 me3_native_setters: the draws' state setters native. 228 me3_ring_relaxed_wake. 229 me3_constants_skip_same. 230 rotates 225/226/221/227/228/229/231/193. 231 me3_blocks_skip_same. 226 me3_umbra_shapes: Umbra tests that are no plain box answered vs visible. "
+                     "208, 211-223, 226-229, 231-235 together. 235 me3_base_batch_textures2. 237 is 232-235 together. 236 rotates 237/235/234/232/233, 40 s each. 232 me3_native_mesh_params. 233 me3_native_umbra_tests. 234 me3_native_material. 227 me3_native_setters: the draws' state setters native. 228 me3_ring_relaxed_wake. 229 me3_constants_skip_same. 230 rotates 225/226/221/227/228/229/231/193. 231 me3_blocks_skip_same. 226 me3_umbra_shapes: Umbra tests that are no plain box answered vs visible. 238 me3_object_table (also in 225): visible static objects prepared from a table. "
+                     "240 me3_static_prepass (ME3 2026-12-23): static prepass meshes by our own code vs the grouped / game's one. "
+                     "241 me3_static_base (ME3 2026-12-23): the main colour pass's static meshes by our own code vs the grouped / game's one. "
+                     "242 me3_static_light (ME3 2026-12-23): the sunlight's static meshes by our own code, with the small-light cut in it. "
+                     "243 me3_particles_live_copy (ME3 2026-12-23): only the live particles of an effect are copied for the renderer. "
+                     "244 me3_particles_parallel (ME3 2026-12-23): particle effects updated on two cores, after the actors. "
+                     "245 me3_particles_parallel_pack (ME3 2026-12-23): ... and packed for the renderer on two cores. "
+                     "247 me3_static_helper (ME3 2026-12-23): the static lists of 240-242 made by a helper thread. "
+                     "248 me3_own_visibility_new_max (ME3 2026-12-23): after a turn, hold back unchecked objects. "
+                     "249 me3_particle_verts (ME3 2026-12-23): the vertices of particle sprites filled by our own code. "
+                     "250 me3_texture_update (ME3 2026-12-23): the texture streaming update without waiting for other threads. "
+                     "255 me3_occlusion_no_wait (ME3 2026-12-23): the game's occlusion reads never wait for the GPU. "
+                     "251 all of 238-250 and 255; 252 the static renderer, 240-242 and 247; 253 particles and textures, 243-245, 249, 250. "
+                     "261 the fight parts, 256-260; 262 the same in 6 s halves with the CPU times, for a fight (ME3 2026-12-23, B88). "
+                     "263 me3_sound_native (ME3 2026-12-23): the sound engine's hot loops; 264 the same, timed like 262. "
+                     "265 me3_own_visibility_doors, 266 me3_own_visibility_quick (ME3 2026-12-23): less popping; 268 me3_own_visibility_lead; 267 all three. "
+                     "254 (ME3 2026-12-23, B85) rotates 251/239/252/247/255/238, 3.3 minutes a round, with the CPU time of the "
+                     "game's render and game threads: '[me3-ab]' lines. "
                      "Otherwise the part is "
                      "switched off and on every banjo_renut_ab_s seconds; the \"[renut A/B]\" line every 10 s gives "
                      "both halves' frame rate, render thread and GPU time")
-    .range(0, 237);
+    .range(0, 511);
 REXCVAR_DEFINE_INT32(banjo_renut_ab_s, 4, "Banjo", "Renut's renderer: the half-period of banjo_renut_ab_target, in seconds")
     .range(1, 60);
 REXCVAR_DEFINE_BOOL(banjo_renut_push_point_only, true, "Banjo/Enhancements",
@@ -714,13 +748,28 @@ struct Stats {
   struct Half {
     uint64_t game_frames = 0, render_frames = 0, gpu_frames = 0;
     double render_ms = 0.0, gpu_ms = 0.0, seconds = 0.0;
+    double cpu[2] = {-1.0, -1.0};  // 254: CPU ms of the game's render and game threads
   };
   Half total, halves[2];   // halves[1]: the part on, [0]: off
   int half = 1;            // the half now running (the render thread applies it)
   int applied = -1;        // the half the render thread applied last
   int applied_target = 0;
   unsigned sweep_report = 0;
+  // 254 (ME3 2026-12-23, B85): each half lasts `seconds`, of which the first `settle` do not count: after a change of the visible
+  // set Umbra needs seconds to calm down.
+  struct Part { int target; double seconds, settle; };
+  static constexpr Part kB85[] = {{251, 25, 10}, {239, 25, 10}, {252, 12, 3}, {247, 12, 3}, {255, 12, 3}, {238, 12, 3}};
+  // 262 (ME3 2026-12-23, B88): only the fight parts (261), in short halves, because a fight changes all the time.
+  static constexpr Part kB88 = {261, 6, 1};
+  static constexpr Part kSound = {263, 6, 1};  // 264 (2026-12-23): the sound engine's loops, timed the same way
+  const Part &TimedPart(int configured) const { return configured == 262 ? kB88 : configured == 264 ? kSound : kB85[b85_step % 6]; }
+  unsigned b85_step = 0;    // two halves a step
+  bool b85_second = false, b85_counting = false;
+  double b85_cpu[2] = {-1.0, -1.0};
+  int B85FirstHalf() const { return int((b85_step ^ b85_step / 6) & 1) ^ 1; }
+  void B85(std::chrono::steady_clock::time_point now, int configured);
   int Target(int configured) const {
+    if (configured == 254 || configured == 262 || configured == 264) return TimedPart(configured).target;
     constexpr int targets[] = {193, 194, 191, 189, 190, 196, 201, 202, 205};
     constexpr int b81[] = {225, 208, 211, 222, 219, 220, 223, 212};  // ME3 (2026-12-22): all together, then one by one
     if (configured == 224) return b81[sweep_report % 8];
@@ -740,6 +789,7 @@ struct Stats {
   std::chrono::steady_clock::time_point half_start{};
 };
 Stats g_stats;
+const char *AbName(int target);
 
 const char *AbName(int target) {
   switch (target) {
@@ -797,7 +847,7 @@ const char *AbName(int target) {
   case 221: return "me3_light_lists";
   case 222: return "me3_instancing";
   case 223: return "me3_instancing_base";
-  case 225: return "all of 208 211-223, 226-229, 231-235";
+  case 225: return "all of 208 211-223, 226-229, 231-235, 238";
   case 226: return "me3_umbra_shapes";
   case 227: return "me3_native_setters";
   case 228: return "me3_ring_relaxed_wake";
@@ -808,6 +858,34 @@ const char *AbName(int target) {
   case 234: return "me3_native_material";
   case 235: return "me3_base_batch_textures2";
   case 237: return "all of 232-235";
+  case 238: return "me3_object_table";  // ME3 (2026-12-23)
+  case 240: return "me3_static_prepass";  // ME3 (2026-12-23)
+  case 241: return "me3_static_base";  // ME3 (2026-12-23)
+  case 242: return "me3_static_light";  // ME3 (2026-12-23)
+  case 243: return "me3_particles_live_copy";  // ME3 (2026-12-23)
+  case 244: return "me3_particles_parallel";  // ME3 (2026-12-23)
+  case 245: return "me3_particles_parallel_pack";  // ME3 (2026-12-23)
+  case 246: return "me3_static_ahead_no_state";  // ME3 (2026-12-23), a diagnostic
+  case 247: return "me3_static_helper";  // ME3 (2026-12-23)
+  case 248: return "me3_own_visibility_new_max";  // ME3 (2026-12-23)
+  case 249: return "me3_particle_verts";  // ME3 (2026-12-23)
+  case 250: return "me3_texture_update";  // ME3 (2026-12-23)
+  case 251: return "all new parts, 238-250 and 255";
+  case 252: return "static renderer, 240-242 and 247";
+  case 253: return "particles and textures, 243-245, 249, 250";
+  case 255: return "me3_occlusion_no_wait";  // ME3 (2026-12-23)
+  case 256: return "me3_particles_check_cache";  // ME3 (2026-12-23)
+  case 257: return "me3_anim_unseen_half";  // ME3 (2026-12-23)
+  case 258: return "me3_anim_small_half";  // ME3 (2026-12-23)
+  case 259: return "me3_byte_loops";  // ME3 (2026-12-23)
+  case 260: return "me3_script_native";  // ME3 (2026-12-23)
+  case 261: return "fight parts, 256-260";  // ME3 (2026-12-23)
+  case 263: return "me3_sound_native";  // ME3 (2026-12-23)
+  case 265: return "me3_own_visibility_doors";  // ME3 (2026-12-23)
+  case 266: return "me3_own_visibility_quick";  // ME3 (2026-12-23)
+  case 268: return "me3_own_visibility_lead";  // ME3 (2026-12-23)
+  case 267: return "less popping, 265, 266, 268";  // ME3 (2026-12-23)
+  case 239: return "me3_own_visibility";  // ME3 (2026-12-23)
   case 199: return "me3_occlusion_early";
   case 202: return "me3_delta_fold40";
   case 201: return "me3_delta_multiload";
@@ -833,6 +911,9 @@ void AbApply(int target, bool on) {
 #endif
   if (target == 204)
     g_me3_stack_vectors.store(on && REXCVAR_GET(me3_stack_vectors), std::memory_order_relaxed);
+  if (target == 259 || target == 261) me3::g_byte_loops.store(on && REXCVAR_GET(me3_byte_loops), std::memory_order_relaxed);
+  if (target == 260 || target == 261) me3::SetScriptMode(on ? REXCVAR_GET(me3_script_native) : 0);
+  if (target == 263) me3::g_sound_mode.store(on ? REXCVAR_GET(me3_sound_native) : 0, std::memory_order_relaxed);
   if (target == 196)
     g_me3_copy_locals.store(on && REXCVAR_GET(me3_copy_locals), std::memory_order_relaxed);
   if (target == 188) Me3PromotedCallsAb(on);  // ME3 (2026-12-14): the promoted indirect calls (sa2_codegen_checks.cpp)
@@ -850,7 +931,45 @@ void AbApply(int target, bool on) {
 
 }  // namespace
 
+// One step of 254 or 262, with the mutex held. The line comes after both halves.
+void Stats::B85(std::chrono::steady_clock::time_point now, int configured) {
+  const Part &part = TimedPart(configured);
+  if (!b85_step && !b85_second && !b85_counting && half != B85FirstHalf()) half = B85FirstHalf();
+  const double at = std::chrono::duration<double>(now - half_start).count();
+  if (!b85_counting && at >= part.settle) {
+    b85_counting = true;
+    halves[half] = {};
+    for (int i = 0; i < 2; ++i) b85_cpu[i] = Me3AbCpuMs(Me3AbThread(i));
+  }
+  if (at < part.seconds) return;
+  Half &h = halves[half];
+  for (int i = 0; i < 2; ++i) {
+    const double cpu = Me3AbCpuMs(Me3AbThread(i));
+    if (cpu >= 0.0 && b85_cpu[i] >= 0.0 && h.game_frames) h.cpu[i] = (cpu - b85_cpu[i]) / double(h.game_frames);
+  }
+  b85_counting = false;
+  half_start = now;
+  if (!b85_second) {
+    b85_second = true;
+    half ^= 1;
+    return;
+  }
+  const auto line = [](const Half &x) {
+    return fmt::format("{:.2f} fps, UE3 render thread {:.2f} ms CPU a frame, game thread {:.2f}, our draw thread {:.2f}, GPU {:.2f} ({:.0f} s)",
+                       x.seconds > 0.0 ? double(x.game_frames) / x.seconds : 0.0, x.cpu[0], x.cpu[1],
+                       x.render_frames ? x.render_ms / double(x.render_frames) : 0.0, x.gpu_frames ? x.gpu_ms / double(x.gpu_frames) : 0.0,
+                       x.seconds);
+  };
+  REXLOG_INFO("[me3-ab] round {}, {} ({}): on {}; off {}; {} first", b85_step / 6 + 1, part.target, AbName(part.target), line(halves[1]),
+              line(halves[0]), half ? "off" : "on");
+  halves[0] = halves[1] = {};
+  b85_second = false;
+  ++b85_step;
+  half = B85FirstHalf();
+}
+
 void StatsGameFrame() {
+  Me3AbNoteThread(Me3AbThread::kRender);  // UE3's render thread swaps
   const auto now = std::chrono::steady_clock::now();
   std::lock_guard lock(g_stats.mutex);
   if (g_stats.start == std::chrono::steady_clock::time_point{}) {
@@ -865,7 +984,9 @@ void StatsGameFrame() {
   const int configured = REXCVAR_GET(banjo_renut_ab_target);
   const int target = g_stats.Target(configured);
   const double since = std::chrono::duration<double>(now - g_stats.last_report).count();
-  if (configured == 195 || configured == 203 || configured == 206 || configured == 224 || configured == 230 || configured == 236) {
+  if (configured == 254 || configured == 262 || configured == 264) {
+    g_stats.B85(now, configured);
+  } else if (configured == 195 || configured == 203 || configured == 206 || configured == 224 || configured == 230 || configured == 236) {
     // Each target gets both orders in two complete rotations.
     g_stats.half = int(since < 5.0) ^ g_stats.ReverseOrder(configured);
   } else if (target && std::chrono::duration<double>(now - g_stats.half_start).count() >= double(REXCVAR_GET(banjo_renut_ab_s))) {
@@ -935,7 +1056,7 @@ void StatsGameFrame() {
                                   g_tex_cards[3].exchange(0, std::memory_order_relaxed))
                     : std::string());
   }
-  if (target) {
+  if (target && configured != 254 && configured != 262 && configured != 264) {
     const Stats::Half &on = g_stats.halves[1], &off = g_stats.halves[0];
     auto line = [](const Stats::Half &h) {
       return fmt::format("{:.2f} fps, render thread {:.2f} ms a frame, GPU {:.2f} ms a frame ({:.0f} s)",
@@ -1090,6 +1211,12 @@ void StatsRenderThreadFrame(double busy_ms) {
     Me3InterlockedAb(true);
   if (previous == 204 && target != previous)
     g_me3_stack_vectors.store(REXCVAR_GET(me3_stack_vectors), std::memory_order_relaxed);
+  if ((previous == 259 || previous == 261) && target != previous)
+    me3::g_byte_loops.store(REXCVAR_GET(me3_byte_loops), std::memory_order_relaxed);
+  if ((previous == 260 || previous == 261) && target != previous)
+    me3::SetScriptMode(REXCVAR_GET(me3_script_native));
+  if (previous == 263 && target != previous)
+    me3::g_sound_mode.store(REXCVAR_GET(me3_sound_native), std::memory_order_relaxed);
   if (previous == 196 && target != previous)
     g_me3_copy_locals.store(REXCVAR_GET(me3_copy_locals), std::memory_order_relaxed);
   if (apply)
@@ -1177,6 +1304,11 @@ bool Me3RasterModeAbOn() { return g_ab_off.load(std::memory_order_relaxed) != 20
 // ME3 (2026-12-22): 208, 211-223 and 226 ask here; 225 switches all of them.
 bool Me3AbTargetOn(int target) {
   const int off = g_ab_off.load(std::memory_order_relaxed);
+  if (off == 251) return target < 238 || (target > 250 && target != 255);
+  if (off == 261) return target < 256 || target > 260;
+  if (off == 267) return target != 265 && target != 266 && target != 268;
+  if (off == 252) return !(target >= 240 && target <= 242) && target != 247;
+  if (off == 253) return !(target >= 243 && target <= 245) && target != 249 && target != 250;
   return off != target && off != 225 && !(off == 237 && target >= 232 && target <= 235);
 }
 bool Me3PrepassBatchAbOn() { return Me3AbTargetOn(211); }  // ME3 (2026-12-22)
@@ -1734,6 +1866,12 @@ bool UploadCached() {
 }
 
 void BeforeDeviceCreated() {
+  if (REXCVAR_GET(me3_byte_loops)) {
+    me3::g_byte_loops.store(true, std::memory_order_relaxed);
+    REXLOG_INFO("[me3-script] 8-byte copies in one go (me3_byte_loops)");
+  }
+  me3::SetScriptMode(REXCVAR_GET(me3_script_native));
+  me3::g_sound_mode.store(REXCVAR_GET(me3_sound_native), std::memory_order_relaxed);
 #if defined(__SWITCH__) && defined(__aarch64__)
   if (REXCVAR_GET(me3_stack_vectors)) {
     g_me3_stack_vectors.store(true, std::memory_order_relaxed);

@@ -304,11 +304,34 @@ class Me2App : public rex::ReXApp {
            "me3_umbra_latent = 0\nme3_umbra_retest_frames = 1\nme3_umbra_retest_occluded = 1\nme3_umbra_cpu = 0\n"
            // ME3 (2026-12-22): static prepass meshes in groups (me3_prepass_batch.cpp), off until the PC / console A/B (211).
            "me3_prepass_batch = false\n"
+           // ME3 (2026-12-23): the static prepass by our own code (me3_static_prepass.cpp), PC only so far (A/B 240).
+           "me3_static_prepass = false\n"
+           // ME3 (2026-12-23): the main colour pass's static meshes too (me3_static_base.cpp), PC only so far (A/B 241).
+           "me3_static_base = false\n"
+           // ME3 (2026-12-23): the sunlight on static meshes (me3_static_light.cpp), PC only so far (A/B 242).
+           "me3_static_light = false\n"
+           // ME3 (2026-12-23): those lists made by a helper thread (me3_static_helper.cpp), PC only so far (A/B 247).
+           "me3_static_helper = false\n"
+           // ME3 (2026-12-23): only live particles copied for the renderer (me3_particles.cpp), PC only so far (A/B 243).
+           "me3_particles_live_copy = false\n"
+           // ME3 (2026-12-23): effects updated on two cores (me3_particles_parallel.cpp), PC only so far (A/B 244).
+           "me3_particles_parallel = false\n"
+           // ... and packed for the renderer on two cores (A/B 245).
+           "me3_particles_parallel_pack = false\n"
+           // ME3 (2026-12-23): sprite vertices by our own code (me3_particle_verts.cpp), PC only so far (A/B 249).
+           "me3_particle_verts = false\n"
+           // ME3 (2026-12-23): the texture streaming update without its wait (me3_texture_update.cpp), PC only so far (A/B 250).
+           "me3_texture_update = false\n"
+           // ME3 (2026-12-23): the game's occlusion reads never wait for the GPU (me3_occlusion_queries.cpp), PC only so far (A/B 255).
+           "me3_occlusion_no_wait = false\n"
+           // ME3 (2026-12-23): UE3's one-colour vertex stream reaches every vertex (render/draw.cpp; London rocks flickered).
+           "me3_renut_one_vertex_streams = true\n"
            // ... and the main colour pass's (me3_base_batch.cpp), off until the PC / console A/B (219).
            "me3_base_batch = false\n"
            "me3_base_batch_textures = false\n"
            "me3_base_batch_textures2 = false\n"  // the third list, 829D5278 (235)
            // ... and copies of one mesh in a prepass group in one draw call (backend/queued.cpp), off until the A/B (222).
+           "me3_object_table = false\n"  // ME3 (2026-12-23): me3_object_table.cpp, off until the console A/B (238)
            "me3_instancing = false\n"
            "me3_instancing_base = false\n"
            "me3_occlusion_worker = true\nme3_occlusion_strict = true\n"
@@ -343,11 +366,17 @@ class Me2App : public rex::ReXApp {
 #endif
 #if REX_PLATFORM_SWITCH
            "banjo_renut_heap_walk_every = 0\n"
+           // ME3 (2026-12-23, hitches in the B83 play session; work/me3_perf_map/hitches_1223.md): new textures spread
+           // over frames (4 MB, ~11 ms of our draw thread, a frame), compiled shaders packed in RAM, the PC's
+           // pipelines built ahead.
+           "me2_renut_upload_budget_kb = 4096\nme2_renut_upload_stream_min_kb = 64\nme3_upload_stream_always_kb = 16\n"
+           "me3_dksh_ram = true\nme3_pipeline_seed = \"pipeline_seed.bin\"\n"
            "me3_title_hd = true\nme3_title_hd_height = 480\n"  // 2026-12-18: main-menu scene at 480p at least (sa2_render_height_* is 360)
            "me3_switch_button_icons = true\n"
            "me3_interrupt_paragon_colour = true\n"  // 2026-12-22: ZL keeps letters + glow (was one flat cyan)
            "me3_switch_start_prompt = true\n"
            "me3_switch_controller_label = true\n"
+           "switch_map_fallback = true\n"        // 2026-12-23, port 56: B86's black screen (a refused memory map)
            "me3_thread_retry = true\nme3_ring_stalls = true\n"
            // ME3 (2026-12-14, B41 combined build): the perf items that passed their checks are on by default on the
            // Switch: #754 native constants (PC 38/40), native LZX (PC 39), compare8 (14,066 ARM64 cases), the six-channel

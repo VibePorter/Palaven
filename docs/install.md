@@ -10,7 +10,8 @@ be made from **your own copy**; this repository has none of them ([building.md](
 - **Title Update 6** (v0.0.6.14), the Xbox LIVE update package. The NRO is built against it; the disc version alone
   does not work.
 - Optional: your DLC packages, and ME2 saves for the character import ([me2-import.md](me2-import.md)).
-- The build output: `me3.nro`, `deko3d_glsl.bin`, `deko3d_shaders.bin`, `deko3d_shaders.bin.idx`.
+- The build output: `me3.nro`, `deko3d_glsl.bin`, `deko3d_shaders.bin`, `deko3d_shaders.bin.idx`; optional, against
+  stalls: `deko3d_shaders.pack` and `pipeline_seed.bin` ([building.md](building.md#6-the-switch-nro-wsl)).
 
 ## SD card layout
 
@@ -21,6 +22,8 @@ sdmc:/switch/me3-nx/
   ├── deko3d_glsl.bin             every game shader as GLSL (made from your game)
   ├── deko3d_shaders.bin          precompiled shader variants (made from your game)
   ├── deko3d_shaders.bin.idx      its index
+  ├── deko3d_shaders.pack         (optional) the same variants as one file kept in RAM (made from your game)
+  ├── pipeline_seed.bin           (optional) pipelines to build ahead
   ├── game_root/                  disc 1 + disc 2 merged, with TU6's default.xexp next to default.xex
   ├── update/                     the rest of TU6: patch_001.sfar, BIOGame/DLC/DLC_UPD_Patch01 and 02
   ├── dlc/                        DLC packages, as downloaded (one STFS file each)

@@ -60,9 +60,17 @@ console would stall the game.
 | `me3_perf_hooks.cpp`, `me3_state_census.cpp` | render-thread hooks ported from ME2, state census |
 | `me3_prepass_batch.cpp`, `me3_base_batch.cpp`, `me3_static_replay.cpp` | static meshes that share their draw state drawn in groups: depth prepass and main colour pass (section 5) |
 | `me3_native_setters.cpp`, `me3_native_mesh_params.cpp`, `me3_native_material.cpp`, `me3_native_umbra_tests.cpp` | native versions of hot render-thread functions: draw state, mesh and material parameters, Umbra's test boxes |
+| `me3_own_visibility.cpp` | the port's own search for visible objects, instead of Umbra's; it also draws what is behind an opening door early |
+| `me3_static_prepass.cpp`, `me3_static_base.cpp`, `me3_static_light.cpp`, `me3_static_engine.h` | the static world drawn by native code: depth, main colour, sunlight |
+| `me3_static_helper.cpp`, `me3_static_helper_lists.cpp` | the same lists made ahead on another core |
+| `me3_object_table.cpp` | native per-object preparation |
+| `me3_particles.cpp`, `me3_particles_parallel.cpp`, `me3_particle_verts.cpp` | particles: live ones only, two cores, native sprite vertices |
+| `me3_texture_update.cpp` | the texture streaming update without its wait |
+| `me3_anim_rate.cpp`, `me3_script.cpp` | animation at half rate for unseen characters; a native interpreter for UnrealScript |
+| `me3_sound.cpp` | hot loops of the Wwise sound engine in native code |
 | `me3_light_lists.cpp` | per object, walks only the lights that can affect it |
 | `me3_gfx_switches.cpp` | switches for the game's own graphics features (its anti-aliasing, ambient occlusion, light shafts, ...) |
-| `me3_draw_census.cpp`, `me3_light_shadow_batch.cpp`, `me3_shader_origin.cpp` | counters and traces for development |
+| `me3_hitches.cpp`, `me3_tick_census.cpp`, `me3_static_links.cpp`, `me3_static_ahead.cpp`, `me3_draw_census.cpp`, `me3_light_shadow_batch.cpp`, `me3_shader_origin.cpp` | counters and traces for development |
 | `me3_me2_import.cpp`, `me3_me2_save.cpp` | the ME2 character import ([me2-import.md](me2-import.md)) |
 | `me3_button_icons.cpp`, `me3_start_prompt.cpp`, `me3_gameover_layout.cpp` | Switch button glyphs and prompts; `me3_interrupt_colour.h` recolours the Paragon interrupt prompt |
 | `me3_language.cpp`, `me3_postprocess.cpp`, `me3_gyro_menu.cpp`, `me3_ini_override.cpp` | language choice, post-effect and gyro option rows, the game's ini settings |
@@ -71,10 +79,10 @@ console would stall the game.
 | `me3_lzx.cpp` | XMem LZX decompression of the game's packages |
 | `app/me2_src/` | code shared with ME2: start-up, `BuiltInConfig()` (both games' defaults), culling, natives, menus |
 
-## 5. Less work for the render thread
+## 5. Less work for the game's own threads
 
 UE3's render thread draws each static mesh by itself: it sets the shaders, the material, the light map and the
-transform, then draws. That thread, not the GPU, limits the frame rate in busy scenes. Three ideas reduce its work:
+transform, then draws. That thread, not the GPU, limited the frame rate in busy scenes. These ideas reduce its work:
 
 - **Skip what is hidden.** The game's Umbra library draws test boxes and asks the GPU whether any pixel was visible.
   The GPU's answer comes a frame or more too late, so the port used to answer "visible" every time.
@@ -84,7 +92,16 @@ transform, then draws. That thread, not the GPU, limits the frame rate in busy s
   mesh of a group goes through the game's code; the rest are attached to it with only their own data. Meshes that do
   not fit stay with the game's code. The colour pass has three lists: `sub_829D5448` (light per vertex),
   `sub_829D4ED8` and `sub_829D5278` (light map textures).
-- **Do the same work natively.** Small functions called for every draw are rewritten in C++.
+- **Do the same work natively.** Small functions called for every draw are rewritten in C++, and the static world's
+  passes are drawn by native code as a whole.
+- **Use another core.** The static lists are made ahead on a second core while the render thread goes on.
+- **Never wait for the GPU.** Occlusion answers that are late are replaced by the object's last known one.
+
+In fights the game thread is the limit instead: scripts, animation, particles, and the sound engine it shares cores with.
+
+Two files of native code are made from your own copy of the game during codegen, not part of this repository:
+`me3_particle_tick.inc` and `me3_sound_scalar.inc` in `app/generated/default` (`tools/me3/split_particle_tick.py`,
+`tools/me3/sound_scalar.py`, both run by `tools/post_codegen.py`).
 
 Each part has its own switch. Most groupings and native functions also have a check mode that compares their result
 with the game's own code ([measuring.md](measuring.md)).

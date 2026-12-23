@@ -277,6 +277,34 @@ Left Check(PPCContext& ctx, uint8_t* base, uint32_t commander) {
 
 }  // namespace
 
+// me3_own_visibility.cpp: boxes of its own with Umbra's test state, after the search. Takes 'boxes' either way.
+bool Me3OwnVisQueue(PPCContext& ctx, uint8_t* base, uint32_t commander, renut::gpu::BoxDraws* boxes, bool keep_state) {
+  boxes->query_op = Me3QueryRenderOp();
+  const uint32_t device = Ld32(base, kDevicePtr);
+  if (!boxes->query_op || boxes->draws.empty() || Me3StaticReplayRecording() || Ld32(base, kDrawState + 0x10) ||
+      renut::gpu::IsRecordingCommandBuffer(device) || !renut::gpu::DrawBatchesPossible()) {
+    boxes->draws.clear();  // empty: only given back
+    renut::gpu::QueueBoxDraws(device, kTriangles, kStride, boxes);
+    return false;
+  }
+  Kick(ctx, base, device);
+  if (!Ld32(base, commander + 0x44)) {  // left at 0 (the check): the game sets the state again when it needs it; kept: it undoes it
+    const uint32_t view = Ld32(base, commander + 0x50);
+    ctx.r3.u64 = view;
+    sub_82A06298(ctx, base);
+    ctx.r3.u64 = view;
+    ctx.r4.u64 = view + 0x230;
+    ctx.r5.u64 = view + 0x2F0;
+    sub_82B64610(ctx, base);
+    if (keep_state) St32(base, commander + 0x44, 1);
+  }
+  if (g_me2_draw_prepare) g_me2_draw_prepare(base, device);
+  St32(base, device + 0x3604, Ld32(base, device + 0x30));
+  const bool queued = renut::gpu::QueueBoxDraws(device, kTriangles, kStride, boxes);
+  Kick(ctx, base, device);
+  return queued;
+}
+
 bool Me3NativeUmbraTests(PPCContext& ctx, uint8_t* base) {
   if (g_mode == 0xFF) [[unlikely]]
     g_mode = !REXCVAR_GET(me3_native_umbra_tests) ? 0 : REXCVAR_GET(me3_native_umbra_tests_check) ? 2 : 1;

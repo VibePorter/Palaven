@@ -127,6 +127,14 @@ REXCVAR_DEFINE_INT32(me2_renut_upload_stream_min_kb, 256, "ME2/Renderer",
     .range(0, 1 << 20)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// ME3 (2026-12-23, console B83: frames of 100-245 ms with 40-80 MB of new textures at ~2.8 ms a MB): with 64 KB levels
+// always at once, 300 new textures still put ~26 MB into one frame. This is the largest level that ignores the budget.
+REXCVAR_DEFINE_INT32(me3_upload_stream_always_kb, 64, "ME3/Renderer",
+                     "me2_renut_upload_budget_kb: levels up to this many KB are uploaded at the first bind even when the "
+                     "frame's budget is spent (64 = as before)")
+    .range(0, 1024)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 // Texture upload work on Renut's render thread (hash + untile + convert + copy recording), us since the start
 // (me2_frame_diag.cpp's spike lines take the difference per frame).
 std::atomic<uint64_t> g_me2_texture_work_us{0};
@@ -1949,22 +1957,32 @@ void NoteWork(uint64_t us) {
   s.frame_us_max = std::max(s.frame_us_max, s.frame_us);
 }
 
+// ME3 (2026-12-23): a texture the game's side may replace (button icons, the controller diagram: ReadLevel's test at
+// level 0) goes up whole: only that path makes its HD levels (UpgradeToHdIcon).
+bool Replaceable(const HostTexture &t) {
+  if (!g_texture_replace || t.info.guest_block_bytes != 4 || t.info.block_size != 1)
+    return false;
+  return g_texture_replace_wants ? g_texture_replace_wants(t.width, t.height) : (t.width <= 128 && t.height <= 128);
+}
+
 // A large mipmapped 2D texture's first upload, under a budget.
 bool Streamable(const HostTexture &t) {
   static const uint64_t min_bytes = uint64_t(std::max(0, REXCVAR_GET(me2_renut_upload_stream_min_kb))) << 10;
   return UploadBudgetBytes() && t.dimension == TextureDimension::Tex2D && !t.stacked && t.mip_levels > 1 &&
-         !t.render_target && !t.gpu_written && TextureBytes(t) >= min_bytes;
+         !t.render_target && !t.gpu_written && TextureBytes(t) >= min_bytes && !Replaceable(t);
 }
 
-// Its small levels now (each <= 64 KB, always), then larger ones while the frame's budget lasts; the rest queued.
+// Its small levels now (each <= me3_upload_stream_always_kb, always), then larger ones while the frame's budget lasts; the rest queued.
 bool UploadProgressive(HostTexture &t, const TextureFetch &fetch) {
   BudgetFrame();
+  static const uint64_t always = uint64_t(std::max(0, REXCVAR_GET(me3_upload_stream_always_kb))) << 10;
   const uint64_t budget = UploadBudgetBytes();
   uint32_t from = t.mip_levels;
   uint64_t used = 0;
   while (from > 0) {
     const uint64_t bytes = LevelBytes(t, from - 1);
-    if (bytes > (64u << 10) && g_budget_used + used + bytes > budget) break;
+    // At least the smallest level, whatever its size: the sampler needs one.
+    if (from != t.mip_levels && bytes > always && g_budget_used + used + bytes > budget) break;
     used += bytes;
     --from;
   }

@@ -9,6 +9,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstring>
 #include <initializer_list>
@@ -16,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -256,6 +258,7 @@ struct DrawCapture {
   std::vector<u8> verify;  // sa2-nx: the whole device as well (sa2_renut_snapshot_deltas_verify)
   DrawCall call;
   BatchFollowers followers;  // ME3 (2026-12-22, draw_batch.h): drawn after 'call'; empty again once drawn
+  LinkDraws *links = nullptr;  // ME3 (2026-12-23, draw_batch.h): the same
   BoxDraws *boxes = nullptr;  // ME3 (2026-12-22, draw_batch.h): drawn instead of 'call' alone; null again once drawn
   // banjo-nx (2026-10-19, CPU proposal 23): a queued clear's or resolve's arguments. They come from the same pool as
   // the draws' captures: each made three heap allocations on the game thread (its arguments, a device snapshot, a
@@ -1325,6 +1328,89 @@ void DrawBoxesLocked(DrawCapture &capture, const u8 *device, DrawCall call, cons
   GiveBoxDraws(std::exchange(capture.boxes, nullptr));
 }
 
+// ME3 (2026-12-23, QueueLinkDraws): each draw = the one before it + its patches, on the chain's device copy.
+std::mutex g_link_draws_mutex;
+std::vector<LinkDraws *> g_link_draws_free;
+void GiveLinkDraws(LinkDraws *links) {
+  links->Clear();
+  std::lock_guard lock(g_link_draws_mutex);
+  g_link_draws_free.push_back(links);
+}
+
+// ME3 (2026-12-23, QueueOpenLinkDraws): the item is there before its draws.
+std::mutex g_open_links_mutex;
+std::condition_variable g_open_links_closed;
+std::atomic<uint64_t> g_open_links_items{0}, g_open_links_waited{0}, g_open_links_ns{0};
+void WaitOpenLinks(LinkDraws &links) {
+  if (links.open.load(std::memory_order_acquire) == 0)
+    return;
+  const auto start = std::chrono::steady_clock::now();
+  for (u32 i = 0; i < 64 && links.open.load(std::memory_order_acquire); ++i)
+    std::this_thread::yield();
+  if (links.open.load(std::memory_order_acquire)) {
+    std::unique_lock lock(g_open_links_mutex);
+    g_open_links_closed.wait(lock, [&] { return links.open.load(std::memory_order_acquire) == 0; });
+  }
+  g_open_links_waited.fetch_add(1, std::memory_order_relaxed);
+  g_open_links_ns.fetch_add(
+      uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()),
+      std::memory_order_relaxed);
+}
+
+void DrawLinksLocked(DrawCapture &capture, DrawCall call, const ReplayConstants &chain) {
+  LinkDraws &links = *capture.links;
+  alignas(64) static u8 old[d3d::kDeviceSnapshotSize];
+  std::memcpy(old, g_delta_device, sizeof(old));
+  uint64_t all_vs = 0, all_ps = 0, all_chunks[2] = {0, kIndexBufferChunkBit};
+  const BatchPatch *patch = links.patches.data();
+  const u8 *from = links.bytes.data();
+  bool first = true;
+  for (const LinkDraw &d : links.draws) {
+    uint64_t vs = 0, ps = 0, chunks[2] = {0, kIndexBufferChunkBit};
+    for (u32 i = 0; i < d.patches; ++i, ++patch) {
+      const u32 at = patch->at, last = at + patch->size - 1;
+      std::memcpy(g_delta_device + at, from, patch->size);
+      from += patch->size;
+      if (at >= kDeltaVertexF && last < kDeltaTailBegin) {
+        for (u32 g = (at - kDeltaVertexF) / kDeltaUnitBytes; g <= (last - kDeltaVertexF) / kDeltaUnitBytes; ++g)
+          (g < 64 ? vs : ps) |= uint64_t(1) << (63 - g % 64);
+      } else {
+        for (u32 c = ChainChunkOf(at); c <= ChainChunkOf(last); ++c)
+          chunks[c / 64] |= uint64_t(1) << (c % 64);
+      }
+    }
+    const u32 be = __builtin_bswap32(d.index_buffer);
+    std::memcpy(g_delta_device + d3d::kDeviceOffsetIndexBuffer, &be, 4);
+    if (std::exchange(first, false)) {  // on top of the capture's own changes
+      g_chain_hint.changed[0] |= chunks[0];
+      g_chain_hint.changed[1] |= chunks[1];
+      g_chain_hint.consts_changed |= (vs | ps) != 0;
+    } else {
+      g_chain_hint.seq = ++g_chain_seq;
+      g_chain_hint.changed[0] = chunks[0];
+      g_chain_hint.changed[1] = chunks[1];
+      g_chain_hint.consts_changed = (vs | ps) != 0;
+    }
+    g_chain_vs_dirty |= vs;
+    g_chain_ps_dirty |= ps;
+    all_vs |= vs;
+    all_ps |= ps;
+    all_chunks[0] |= chunks[0];
+    all_chunks[1] |= chunks[1];
+    call.primitive = d.primitive;
+    call.start_index = d.start_index;
+    call.count = d.count;
+    DrawStateLocked(g_delta_device, call, &chain);
+  }
+  std::memcpy(g_delta_device, old, sizeof(old));
+  g_chain_vs_dirty |= all_vs;
+  g_chain_ps_dirty |= all_ps;
+  g_batch_tail = true;
+  g_batch_tail_chunks[0] = all_chunks[0];
+  g_batch_tail_chunks[1] = all_chunks[1];
+  GiveLinkDraws(std::exchange(capture.links, nullptr));
+}
+
 // ME3 (2026-12-22, diagnostic, me3_draw_census.cpp).
 [[gnu::cold, gnu::noinline]] void NoteDrawCensus(const DrawCapture &capture) {
   // The chunks of the vertex fetch constants (+0x700 .. +0x77F) and of the index buffer and streams (+0x31C0 .. +0x327F).
@@ -1355,6 +1441,8 @@ void QueueCapture(DrawCapture *capture) {
   // sa2-nx (2026-10-20, sa2_renut_prefetch_next): the capture and its device bytes, written on the game thread's core,
   // are fetched into the render thread's cache while it does the item before this one.
   render_thread::QueuePrefetched(capture, capture->state.data(), [capture] {
+    if (capture->links) [[unlikely]]
+      WaitOpenLinks(*capture->links);
     DrawCall call = capture->call;
     if (!capture->vertices.empty())
       call.up_vertices = capture->vertices.data();
@@ -1421,6 +1509,8 @@ void QueueCapture(DrawCapture *capture) {
                                   g_chain_id};
       if (capture->boxes) [[unlikely]]
         DrawBoxesLocked(*capture, device, call, chain);
+      else if (capture->links) [[unlikely]]
+        DrawLinksLocked(*capture, call, chain);
       else
         DrawStateLocked(device, call, &chain);
       if (!capture->followers.draws.empty())
@@ -2010,6 +2100,76 @@ static void PrefetchDelta(u32 device_va) {
 static thread_local DrawBatchHook *t_draw_batch = nullptr;
 void SetDrawBatchHook(DrawBatchHook *hook) { t_draw_batch = hook; }
 bool DrawBatchesPossible() { return ChainConstantsOn() && !g_defer_draws; }
+
+LinkDraws *TakeLinkDraws() {
+  std::lock_guard lock(g_link_draws_mutex);
+  if (g_link_draws_free.empty())
+    return new LinkDraws;
+  LinkDraws *links = g_link_draws_free.back();
+  g_link_draws_free.pop_back();
+  return links;
+}
+
+void KeepChainConstants(u32 device_va, uint64_t vs, uint64_t ps) {
+  if (!(vs | ps))
+    return;
+  std::lock_guard<std::mutex> chain(g_delta.mutex);
+  if (g_delta.device && g_delta.device == GuestPtr<d3d::Device>(device_va)) {  // else: a whole copy comes
+    g_delta.vs |= vs;
+    g_delta.ps |= ps;
+  }
+}
+
+bool QueueLinkDraws(u32 device_va, LinkDraws *links) {
+  FlushDeferredVertices(device_va);
+  RunReadyCallbacks();
+  if (!links->draws.empty() && DrawBatchesPossible()) {
+    DrawCall call;
+    call.primitive = links->draws[0].primitive;
+    call.indexed = true;
+    call.start_index = links->draws[0].start_index;
+    call.count = links->draws[0].count;
+    std::unique_lock<std::mutex> chain(g_delta.mutex);
+    if (DrawCapture *capture = CaptureDelta(device_va, call)) {
+      capture->links = links;
+      QueueCapture(capture);
+      return true;
+    }
+  }
+  GiveLinkDraws(links);
+  return false;
+}
+
+bool QueueOpenLinkDraws(u32 device_va, LinkDraws *links, const LinkDraw &first) {
+  FlushDeferredVertices(device_va);
+  RunReadyCallbacks();
+  if (!DrawBatchesPossible())
+    return false;
+  DrawCall call;
+  call.primitive = first.primitive;
+  call.indexed = true;
+  call.start_index = first.start_index;
+  call.count = first.count;
+  std::unique_lock<std::mutex> chain(g_delta.mutex);
+  DrawCapture *capture = CaptureDelta(device_va, call);
+  if (!capture)
+    return false;
+  capture->links = links;
+  g_open_links_items.fetch_add(1, std::memory_order_relaxed);
+  QueueCapture(capture);
+  return true;
+}
+void CloseLinkDraws(LinkDraws *links) {
+  // Under the lock: the waiter may give 'links' back as soon as it reads 0, and does not miss the notice.
+  std::lock_guard lock(g_open_links_mutex);
+  links->open.store(0, std::memory_order_release);
+  g_open_links_closed.notify_all();
+}
+void GiveBackLinkDraws(LinkDraws *links) { GiveLinkDraws(links); }
+OpenLinkDrawsWaits TakeOpenLinkDrawsWaits() {
+  return {g_open_links_items.exchange(0, std::memory_order_relaxed), g_open_links_waited.exchange(0, std::memory_order_relaxed),
+          g_open_links_ns.exchange(0, std::memory_order_relaxed)};
+}
 
 BoxDraws *TakeBoxDraws() {
   std::lock_guard lock(g_box_draws_mutex);
