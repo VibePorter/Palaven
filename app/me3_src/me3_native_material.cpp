@@ -28,6 +28,7 @@
 #include "me3_native_setters.h"
 #include "me3_watch.h"
 
+REXCVAR_DECLARE(bool, me3_constants_skip_same);
 REXCVAR_DEFINE_BOOL(me3_native_material, false, "ME3/Performance",
                     "Material shader parameters (values, textures, view matrices) set by one native function that reads only "
                     "what the shader uses (same device bytes). A/B 234")
@@ -200,6 +201,14 @@ Left Material(PPCContext& ctx, uint8_t* base) {
   g_counts = {};
 }
 
+// The checks: with me3_constants_skip_same ours marks no constants that stay the same (device +0 vertex, +8 pixel), the game's code marks
+// them all. Marks only the game set are taken over into 'ours'; one that only ours set stays a difference.
+inline void ForgiveSkippedMarks(uint8_t* ours, const uint8_t* game) {
+  static const bool skip = REXCVAR_GET(me3_constants_skip_same);
+  for (int i = 0; skip && i < 16; ++i)
+    if (!(ours[i] & ~game[i])) ours[i] = game[i];
+}
+
 constexpr uint32_t kDeviceBytes = 0x3680, kPrivateFrom = 0x2B00, kPrivateTo = 0x2F80;  // other threads write the gap
 [[gnu::noinline, gnu::cold]] void Check(PPCContext& ctx, uint8_t* base) {
   // The device (without the gap), then the sampler table, then each listed texture's stamp.
@@ -263,6 +272,7 @@ constexpr uint32_t kDeviceBytes = 0x3680, kPrivateFrom = 0x2B00, kPrivateTo = 0x
   ++g_counts.by[left];
   if (left == kNative) {
     ++g_counts.checked;
+    ForgiveSkippedMarks(after.data(), Raw(base, device));
     at = 0;
     for (size_t i = 0; i < parts.size(); ++i) {
       if (std::memcmp(Raw(base, parts[i].at), after.data() + at, parts[i].size) && clock_moved(parts[i], at)) {

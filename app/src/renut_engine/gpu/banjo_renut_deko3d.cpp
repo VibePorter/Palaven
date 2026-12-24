@@ -8,7 +8,9 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
+#include <string_view>
 #include <chrono>
 #include <thread>  // ultimate base port 525: DkshCacheSyncMain
 #include <unordered_map>
@@ -88,6 +90,20 @@ REXCVAR_DEFINE_BOOL(me3_dksh_ram, false, "ME3/Renderer",
                     "read at the start) instead of read from the SD card when a pipeline first needs them. The same "
                     "shaders. Without the file, or for a shader it lacks: the card, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ME3 (2026-12-24, B87 and B89 console logs): the first 9-10 s of the preparation only sorted the shaders by their place
+// in the DKSH cache file, which is of no use with me3_dksh_ram, and then unpacked and hashed every GLSL text again.
+REXCVAR_DEFINE_BOOL(me3_shader_prep_direct, false, "ME3/Renderer",
+                    "deko3d: with the compiled shaders in RAM (me3_dksh_ram) the startup preparation skips the sorting "
+                    "pass and loads each shader's code by its key, without making a shader object. The same shaders. "
+                    "false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// The preparation ran at the game threads' own priority (0x3B) on core 2, which the game's loading threads prefer: every
+// wait of theirs (a lock, a read) could cost a whole 10 ms turn (75 opens took 4.5-5.4 s; two of them at a time, each
+// 150-370 ms, all of them waits). A thread waiting for one of its locks lends it its priority (Horizon's mutexes).
+REXCVAR_DEFINE_INT32(me3_shader_prep_priority, 0, "ME3/Renderer",
+                     "Horizon priority of the background shader preparation (62 = below the game's threads, which are "
+                     "59; the uam thread uses it too). 0: 59, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Ultimate base port 228 (banjo-nx, 2026-11-01; plume's Deko3DGlslSource says why).
 REXCVAR_DEFINE_BOOL(banjo_deko3d_glsl_on_demand, true, "Banjo/Renut",
                     "deko3d: a shader's GLSL is unpacked from the package again when a new variant needs it instead "
@@ -128,6 +144,12 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_compile_recheck, true, "Banjo/Renut",
                     "deko3d: a shader compile a thread waits for is stored in the DKSH cache as the compiler finishes "
                     "it, and the compiler looks there before each such compile, so the same cache miss asked twice at "
                     "once (a draw and the prebuild) compiles once. The same code. false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ME3 (2026-12-24): what the PC's cache lacks, from the console (docs: work/shader_trace_1224.md).
+REXCVAR_DEFINE_STRING(me3_shader_trace, "", "ME3",
+                      "deko3d: folder next to the program that records every shader compiled while the game runs: a line "
+                      "in compiles.tsv ([shader-trace] in the log) and the exact text as <key>.vert/.frag.glsl, which "
+                      "tools/deko3d_variant_cache.py --texts compiles ahead. Empty: off")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace banjo::renut_gpu::deko3d {
@@ -742,7 +764,58 @@ std::unique_ptr<plume::RenderShader> CreateGameShader(plume::RenderDevice *devic
   return shader;
 }
 
+// me3_shader_trace. On the uam thread, after the waiting thread went on; at most 4,000 texts a session.
+static void TraceCompile(const plume::Deko3DCompileTrace &t) {
+  static const std::filesystem::path dir = NextToExecutable(REXCVAR_GET(me3_shader_trace));
+  static const auto start = std::chrono::steady_clock::now();
+  static uint32_t count = 0;
+  static FILE *table = [] {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    FILE *f = std::fopen((dir / "compiles.tsv").string().c_str(), "a");
+    if (f)
+      std::fprintf(f, "# session (%s %s)\n# seconds\tms\twaited\tresult\tshader\tkey\tbytes\tconstants\n", __DATE__, __TIME__);
+    else
+      REXLOG_WARN("[shader-trace] {} cannot be written; the log lines only", dir.string());
+    return f;
+  }();
+  // The constants the variant sets, right after the #version line (loadVariant).
+  std::string constants;
+  static constexpr std::string_view kDefine = "#define SPIRV_CROSS_CONSTANT_ID_";
+  for (size_t p = t.source.find('\n'); p != std::string::npos && t.source.compare(p + 1, kDefine.size(), kDefine) == 0;) {
+    const size_t end = t.source.find('\n', p + 1);
+    std::string one = t.source.substr(p + 1 + kDefine.size(), end == std::string::npos ? end : end - p - 1 - kDefine.size());
+    std::replace(one.begin(), one.end(), ' ', '=');
+    constants += (constants.empty() ? "" : " ") + one;
+    p = end;
+  }
+  const char *shader = t.name.empty() ? "?" : t.name.c_str();
+  const char *waited = t.drawWaited ? "draw" : "background";
+  const char *result = t.ok ? "ok" : "failed";
+  ++count;
+  if (table) {
+    std::fprintf(table, "%.1f\t%.0f\t%s\t%s\t%s\t%016llX\t%zu\t%s\n",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), t.ms, waited, result,
+                 shader, static_cast<unsigned long long>(t.key), t.source.size(), constants.c_str());
+    std::fflush(table);
+    fsync(fileno(table));
+  }
+  if (count <= 4000) {
+    const auto path = dir / fmt::format("{:016X}.{}.glsl", t.key, t.stage == 4 ? "frag" : "vert");
+    if (FILE *f = std::fopen(path.string().c_str(), "wb")) {
+      std::fwrite(t.source.data(), 1, t.source.size(), f);
+      std::fclose(f);
+    }
+  }
+  REXLOG_INFO("[shader-trace] {}: {} variant {:016X} compiled in {:.0f} ms ({}, {}), constants: {}", count, shader, t.key,
+              t.ms, waited, result, constants.empty() ? "none" : constants);
+}
+
 void InstallShaderCache() {
+  if (!REXCVAR_GET(me3_shader_trace).empty()) {
+    plume::SetDeko3DCompileTrace(&TraceCompile);
+    REXLOG_INFO("[shader-trace] on: shaders compiled in the game are recorded in {}", REXCVAR_GET(me3_shader_trace));
+  }
   // The back end's messages into this log (plume writes them to stderr otherwise), and into deko3d.log next to the NRO,
   // flushed at each line: the log's buffer is lost when the process dies.
   static FILE *diag = std::fopen(NextToExecutable("deko3d.log").string().c_str(), "w");
@@ -1000,6 +1073,58 @@ bool PrewarmGameShaders(plume::RenderDevice *device, const std::function<void(co
   PrewarmProgress state;
   state.total = uint32_t(hashes.size());
   progress(state);
+  if (const int priority = REXCVAR_GET(me3_shader_prep_priority); priority > 0) {
+    const bool ok = R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, u32(priority)));
+    REXLOG_INFO("[deko3d] startup preparation at priority 0x{:X}{} (me3_shader_prep_priority)", priority,
+                ok ? "" : " (NOT accepted: as before)");
+  }
+  if (REXCVAR_GET(me3_shader_prep_direct)) {
+    while (g_pack.loading.load(std::memory_order_acquire) && !g_prewarm_cancel.load(std::memory_order_acquire))
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (g_pack.ready.load(std::memory_order_acquire)) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const plume::Deko3DStats &stats = plume::GetDeko3DStats();
+      std::vector<uint8_t> glsl, dksh;
+      uint32_t direct = 0;
+      for (const uint64_t hash : hashes) {
+        if (g_prewarm_cancel.load(std::memory_order_acquire))
+          break;
+        bool loaded = false;
+        if (const Found found = Find(all, hash); found.entry) {
+          Package &p = *found.package;
+          const PackageEntry *e = found.entry;
+          glsl.resize(e->size);
+          size_t n;
+          {
+            std::lock_guard<std::mutex> lock(p.mutex);
+            n = p.dict ? ZSTD_decompress_usingDDict(p.dctx, glsl.data(), e->size, p.data + e->offset,
+                                                    e->compressedSize, p.dict)
+                       : ZSTD_decompressDCtx(p.dctx, glsl.data(), e->size, p.data + e->offset, e->compressedSize);
+          }
+          if (!ZSTD_isError(n) && n == e->size)
+            loaded = dev->preloadVariant(Fnv1a64(glsl.data(), glsl.size()), dksh);
+        }
+        const uint64_t compiles = stats.shaderCompiles;
+        if (loaded) {
+          ++direct;
+        } else {  // not in the pack or the cache: compiled, as before
+          auto shader = CreateGameShader(device, hash);
+          if (!shader || !dev->loadVariant(static_cast<const plume::Deko3DShader *>(shader.get()), nullptr, 0))
+            ++state.failed;
+        }
+        state.compiled += stats.shaderCompiles != compiles ? 1 : 0;
+        ++state.done;
+        progress(state);
+      }
+      REXLOG_INFO("[deko3d] startup preparation, direct: {} of {} shaders in {:.1f} s, {} by their key, {} compiled now "
+                  "(not in the DKSH cache), {} failed",
+                  state.done, state.total,
+                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), direct, state.compiled,
+                  state.failed);
+      SaveShaderCache();
+      return true;
+    }
+  }
   // Dunwall (2026-11-12): the shaders in the order of their default variant's record in the cache (see
   // kPrefetchBytes); those without one last.
   const auto t_order = std::chrono::steady_clock::now();

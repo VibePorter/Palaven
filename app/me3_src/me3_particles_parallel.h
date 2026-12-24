@@ -15,6 +15,7 @@ struct ParallelJob {
 };
 struct ParallelTimes {
   uint64_t runs, jobs, helper_jobs, game_ns, wait_ns, helper_ns;
+  uint64_t woken, second, small;  // batches a helper was woken for; the second one; too small to wake anyone
 };
 
 // Runs every job once on the game thread and the helper; returns when all are done. Game thread only.

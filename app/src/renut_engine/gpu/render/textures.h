@@ -104,6 +104,7 @@ struct HostTexture {
   bool zero_levels = false;
   uint64_t zero_hash = 0;
   uint64_t zero_check_frame = 0;
+  uint64_t zero_interval = UINT64_MAX;  // ME3 (2026-12-24, me3_zero_level_cards): the card interval of the last look
   // me2-nx-deko (2026-10-31, me2_renut_upload_budget_kb): the lowest mip level uploaded so far (0 = all of them). A
   // large new texture gets its small levels at once and the large ones over the next frames, within a per-frame byte
   // budget; until then the sampler clamps to the levels it has (TextureBinding::min_level). stream_id names its entry

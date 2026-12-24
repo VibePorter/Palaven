@@ -8,10 +8,12 @@
 | `deko3d.log` | renderer log; `uam` compile lines there mean a shader pipeline was built while the game ran (a stall) |
 | `logs/rex/rex_profile.log` | the periodic performance report ([measuring.md](measuring.md)) |
 | `logs/rex/rex_freezes.log` | thread stacks during a freeze, with `switch_profile_freeze_ms` set |
+| `logs/rex/rex_long_frames.log` | every thread during single long frames, with `switch_profile_long_frame_ms` set ([measuring.md](measuring.md#freezes)) |
+| `shader_capture/`, `shader_trace/` | shaders the build does not know; shader variants compiled during play (`me3_shader_trace`) |
 
 Useful tags: `[me3]`, `[me3-queries]`, `[me3-occlusion]`, `[tex-stream]`, `[null-tex]`, `[clock]`, `[achievements]`,
 `[base-batch]`, `[light-walk]`, `[instancing]`, `[game-draws]`, `[renut A/B]`, `[me3-ab]`, `[hitch]`, `[tex-wait]`, `[trace]`,
-`[me3-script]`, `[me3-sound]`, `[shader-origin]`.
+`[me3-script]`, `[me3-sound]`, `[shader-origin]`, `[shader-trace]`, `[gc]`, `[level-unload]`, `[loading]`, `[lzx]`, `[save]`.
 
 In **Ryujinx** logs land in `sdmc:/switch/me3-nx/` of Ryujinx's SD folder, and Ryujinx's own log
 (`Logs/Ryujinx_*.log`) has the guest stack of a crash ("`Guest stack trace`" with offsets into the NRO). Set

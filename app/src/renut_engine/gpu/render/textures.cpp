@@ -60,6 +60,13 @@ REXCVAR_DEFINE_BOOL(me3_renut_zero_level_recheck, true, "ME3/Renderer",
                     "hashed every 8 frames, at most 24 textures a frame, until it changes, then is uploaded again "
                     "(dishonored-nx: black walls and heads at a distance). Off: the sampled check only")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ME3 (2026-12-24, A/B 274): that check read one texture whole every 8 frames for good in B89's fight (747 times, never
+// changed): ~2.3 ms of the draw thread in every eighth frame.
+REXCVAR_DEFINE_BOOL(me3_zero_level_cards, false, "ME3/Renderer",
+                    "me3_renut_zero_level_recheck reads a texture's data again only when the store cards say a page of it "
+                    "was written since the last look (banjo_renut_store_cards). Off: every 8 frames, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DECLARE(bool, me3_card_blocks_check);  // render/draw.cpp
 // ME3 (2026-12-12, ultimate base port 10, from sasrt-nx).
 REXCVAR_DEFINE_BOOL(me3_deko3d_copy_wait, true, "ME3/Renderer",
                     "On deko3d, a texture or render target leaving a copy layout (an upload, a copy, a resolve copy) "
@@ -721,6 +728,7 @@ bool GuestLevelZero(const uint8_t *p, size_t bytes) {
 }
 // Its counts, logged every 600 frames while a texture is watched.
 uint64_t g_zero_rechecks = 0, g_zero_reuploads = 0, g_zero_marked = 0;
+uint64_t g_zero_unread = 0, g_zero_wrong = 0;  // ME3 (2026-12-24, me3_zero_level_cards)
 
 // Records the copies of every level into 't'. The guest data is read now, or
 // when the command list is submitted if 'defer_read'.
@@ -874,6 +882,7 @@ bool Upload(HostTexture &t, const TextureFetch &fetch, bool defer_read, uint32_t
       ++g_zero_marked;
     t.zero_levels = true;
     t.zero_hash = ContentHash(fetch, t);
+    t.zero_interval = UINT64_MAX;  // the first look after it reads the data once more
     t.zero_check_frame = g_frame;
   } else if (!streaming_levels) {
     t.zero_levels = false;
@@ -2342,7 +2351,19 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           --budget;
           ++g_zero_rechecks;
           t.zero_check_frame = g_frame;
-          if (ContentHash(fetch, t) != t.zero_hash) {
+          // ME3 (2026-12-24, me3_zero_level_cards, A/B 274): not read when no page of it was written since the interval
+          // of the last look (the cards are read before the data, as in CheckedHash). me3_card_blocks_check reads it anyway.
+          static const bool cards_on = REXCVAR_GET(me3_zero_level_cards), check = REXCVAR_GET(me3_card_blocks_check);
+          const bool by_cards = cards_on && banjo::renut_gpu::StoreCardsOn() && banjo::renut_gpu::Me3AbTargetOn(274);
+          KnowGuestExtent(fetch, t);
+          const bool unwritten = by_cards && ExtentClean(t, t.zero_interval);
+          if (by_cards)
+            t.zero_interval = CardsInterval();
+          g_zero_unread += unwritten;
+          const bool changed = (!unwritten || check) && ContentHash(fetch, t) != t.zero_hash;
+          if (changed && unwritten && g_zero_wrong++ < 16)
+            RGPU_WARN("[levels] texture {:08X} changed under clean cards (me3_zero_level_cards)", texture_va);
+          if (changed) {
             worked = true;
             ++g_zero_reuploads;
             t.resident_from = 0;
@@ -2351,11 +2372,12 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
           }
         }
         static uint64_t report_frame = 0;
-        if (g_frame - report_frame >= 600) {
+        if (g_frame - report_frame >= (REXCVAR_GET(me3_card_blocks_check) ? 60 : 600)) {
           report_frame = g_frame;
           RGPU_INFO("[levels] textures with an all-zero level: {} marked, {} whole-data checks, {} uploaded again after "
-                    "their data came in (me3_renut_zero_level_recheck)",
-                    g_zero_marked, g_zero_rechecks, g_zero_reuploads);
+                    "their data came in (me3_renut_zero_level_recheck); {} of the checks without reading, no page written "
+                    "(me3_zero_level_cards), {} of those wrong",
+                    g_zero_marked, g_zero_rechecks, g_zero_reuploads, g_zero_unread, g_zero_wrong);
         }
       }
       if (worked) NoteWork(NowUs() - t0);

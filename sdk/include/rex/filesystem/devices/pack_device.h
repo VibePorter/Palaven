@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -40,6 +41,14 @@ class PackStorage {
   virtual bool ReadAt(uint64_t offset, void* buffer, size_t size) = 0;
   static std::unique_ptr<PackStorage> Open(const std::filesystem::path& path);
 };
+
+// ME3 (2026-12-24): what the asset packs read since the last call (the [io] report).
+struct PackReadStats {
+  uint64_t reads, bytes;            // the game's
+  uint64_t from_window;             // of them, served without the card
+  uint64_t card_calls, card_bytes, card_us;
+};
+PackReadStats TakePackReadStats();
 
 class PackDevice;
 
@@ -75,11 +84,14 @@ class PackFile : public File {
  private:
   // The read without the asynchronous read-ahead (readahead.cpp); ReadSync wraps it.
   X_STATUS ReadSyncPack(std::span<uint8_t> buffer, size_t byte_offset, size_t* out_bytes_read);
+  size_t Fetch(uint64_t offset, uint8_t* out, size_t least, size_t most, size_t room);
 
   PackEntry* pack_entry_;
   // The read-ahead's and the range cache's id of this file: cache_prefix() + path, taken at open (2026-11-07; was a
   // thread_local keyed by the entry's address, which a DLC pack's freed and reused entries could fool).
-  uint32_t cache_id_ = 0;
+  // ME3 (2026-12-24): taken at the first read that needs it (CacheId), no longer at every open.
+  std::atomic<uint32_t> cache_id_{0};
+  uint32_t CacheId();
   // Small reads (<= half the window) are served from a window of the file, as asset_pack.c does per handle.
   std::mutex cache_mutex_;
   std::vector<uint8_t> cache_;

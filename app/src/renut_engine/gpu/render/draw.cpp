@@ -34,6 +34,7 @@
 #include "renut_engine/gpu/backend/gpu_profile.h"
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/d3d/d3d.h"
+#include "renut_engine/gpu/render/card_blocks.h"  // ME3 (2026-12-24)
 #include "renut_engine/gpu/render/format.h"
 #include "renut_engine/gpu/render/resolve_conversion.h"
 #include "renut_engine/gpu/render/tile_rules.h"  // port 546
@@ -84,6 +85,15 @@ REXCVAR_DEFINE_BOOL(me3_renut_one_vertex_streams, false, "ME3/Renderer",
                     "A vertex stream whose buffer holds one vertex (UE3's null colour buffer, one white colour set with "
                     "stride 0) gives that vertex to every index. false: the vertices after the first read whatever "
                     "follows the upload (flickering rocks in London)");
+// ME3 (2026-12-24, A/B 276): PagesClean 16 pages at a time (render/card_blocks.h).
+REXCVAR_DEFINE_BOOL(me3_card_blocks, false, "ME3/Renderer",
+                    "The store cards of a cached copy's pages (banjo_renut_store_cards) are read 16 pages at a time, with "
+                    "one written-at interval for 16 pages in front of the pages' own. The same answers. Off: page by page")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_card_blocks_check, false, "ME3/Renderer",
+                    "Check: every answer of me3_card_blocks held against the page by page one ([card-blocks] lines), and "
+                    "every texture me3_zero_level_cards would not read is read all the same ([levels]). Slow")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // ME3 (2026-12-12, ultimate base port 106): the 7e3 clamp (render/pipeline.h kKeyClamp7e3Mask).
 REXCVAR_DEFINE_BOOL(me3_renut_clamp_7e3, true, "ME3/Renderer",
                     "A pixel shader drawing into a 7e3 target (EDRAM format 3 or 12, exponent bias 0) has its output "
@@ -1089,6 +1099,7 @@ IntervalHash g_interval_hashes[4096];
 // byte's page only, so an unaligned store that runs into the next page leaves that page's cards clean: a page also
 // counts as written when the page before it was.
 uint32_t g_page_serial[0x20000];
+uint32_t g_block_serial[kCardPages / kCardBlockPages];  // ME3 (2026-12-24): the newest of 16 pages (card_blocks.h)
 
 // banjo_renut_store_cards_verify (PC): what the checks found. [0] pages read, [1] found written, [2..5] by the view
 // 0xA0000000 / 0xC0000000 / 0xE0000000 / 0x7F000000, [6] copies written only through the page before theirs,
@@ -1127,6 +1138,30 @@ u32 PhysicalOf(const u8 *data) {
   return UINT32_MAX;
 }
 
+// ME3 (2026-12-24, me3_card_blocks_check): the new check held against the loop's answer, worked out before it without
+// changing anything. 'missed': the loop found a page written, the new check did not (never allowed). 'newer': the other
+// way round (a write that landed between the two).
+bool CheckCardRange(u8 *cards, u32 first, u32 last, u32 serial, u32 proven) {
+  static uint64_t checks = 0, pages = 0, dirty = 0, missed = 0, newer = 0;
+  bool before = true;
+  for (u32 page = first; page <= last; ++page) {
+    const u8 *a = cards + 0xA0000u + page;
+    const bool written = !*a || !cards[0xC0000u + page] || (page && !cards[0xE0000u + page - 1]) ||
+                         (page < 0x1000u && !cards[0x7F000u + page]);
+    before &= !(written ? serial >= proven : g_page_serial[page] >= proven);
+  }
+  const bool clean = CardRangeClean(cards, g_page_serial, g_block_serial, first, last, serial, proven);
+  ++checks, pages += last - first + 1, dirty += !clean;
+  if (clean && !before && missed++ < 16)
+    RGPU_WARN("[card-blocks] pages {:X}-{:X}: a written page was missed (interval {}, proven {})", first, last, serial,
+              proven);
+  newer += !clean && before;
+  if ((checks & 0x7FFF) == 0)
+    RGPU_INFO("[card-blocks] {} checks of {} pages, {} with a page written; missed {}, newer {} (me3_card_blocks_check)",
+              checks, pages, dirty, missed, newer);
+  return clean;
+}
+
 bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
   u8 *cards = StoreCards();
   const u32 offset = cards && bytes ? PhysicalOf(data) : UINT32_MAX;
@@ -1140,6 +1175,20 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
   const u32 last = u32((uint64_t(offset) + bytes - 1) >> 12);
   u32 page = offset >> 12;
   page -= page != 0;
+  if (!diag) {
+    // Some 3,000 calls a frame: one switch to read, and the A/B half asked for once an interval.
+    static const int mode = REXCVAR_GET(me3_card_blocks_check) ? 2 : REXCVAR_GET(me3_card_blocks) ? 1 : 0;
+    static u32 asked = 0;
+    static bool on = false;
+    if (mode == 2) [[unlikely]]
+      return CheckCardRange(cards, page, last, serial, u32(proven));
+    if (mode && asked != serial) {
+      asked = serial;
+      on = banjo::renut_gpu::Me3AbTargetOn(276);
+    }
+    if (on)
+      return CardRangeClean(cards, g_page_serial, g_block_serial, page, last, serial, u32(proven));
+  }
   bool clean = true;
   const u32 own_first = offset >> 12;
   bool own_written = false;
@@ -1168,6 +1217,7 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       __atomic_store_n(e, u8(1), __ATOMIC_RELAXED);
       __atomic_store_n(f, u8(1), __ATOMIC_RELAXED);
       g_page_serial[page] = serial;
+      g_block_serial[page / kCardBlockPages] = serial;
     }
     if (g_page_serial[page] >= u32(proven))
       clean = false;

@@ -26,11 +26,16 @@ REXCVAR_DEFINE_BOOL(allow_game_relative_writes, false, "Filesystem",
 namespace rex::filesystem {
 
 namespace {
+// ME3 (2026-12-24): never the same for two file systems nor for two states of one.
+uint64_t NextTreeVersion() {
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
 std::atomic<OpenObserver> g_open_observer{nullptr};
 }  // namespace
 void SetOpenObserver(OpenObserver observer) { g_open_observer.store(observer, std::memory_order_release); }
 
-VirtualFileSystem::VirtualFileSystem() {}
+VirtualFileSystem::VirtualFileSystem() : tree_version_(NextTreeVersion()) {}
 
 VirtualFileSystem::~VirtualFileSystem() {
   // Delete all devices.
@@ -42,6 +47,7 @@ VirtualFileSystem::~VirtualFileSystem() {
 bool VirtualFileSystem::RegisterDevice(std::unique_ptr<Device> device) {
   auto global_lock = global_critical_region_.Acquire();
   devices_.emplace_back(std::move(device));
+  tree_version_.store(NextTreeVersion(), std::memory_order_release);
   return true;
 }
 
@@ -50,6 +56,7 @@ bool VirtualFileSystem::UnregisterDevice(const std::string_view path) {
   for (auto it = devices_.begin(); it != devices_.end(); ++it) {
     if ((*it)->mount_path() == path) {
       REXFS_DEBUG("Unregistered device: {}", (*it)->mount_path());
+      tree_version_.store(NextTreeVersion(), std::memory_order_release);
       devices_.erase(it);
       return true;
     }
@@ -61,6 +68,7 @@ bool VirtualFileSystem::RegisterSymbolicLink(const std::string_view path,
                                              const std::string_view target) {
   auto global_lock = global_critical_region_.Acquire();
   symlinks_.insert({std::string(path), std::string(target)});
+  tree_version_.store(NextTreeVersion(), std::memory_order_release);
   REXFS_DEBUG("Registered symbolic link: {} => {}", path, target);
 
   return true;
@@ -77,6 +85,7 @@ bool VirtualFileSystem::UnregisterSymbolicLink(const std::string_view path) {
   REXFS_DEBUG("Unregistered symbolic link: {} => {}", it->first, it->second);
 
   symlinks_.erase(it);
+  tree_version_.store(NextTreeVersion(), std::memory_order_release);
   return true;
 }
 
@@ -111,6 +120,18 @@ bool VirtualFileSystem::ResolveSymbolicLink(const std::string_view path, std::st
 }
 
 Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
+  // ME3 (2026-12-24, filesystem_name_index): the game opens file after file of one folder. Each thread remembers the
+  // last folder it resolved on a frozen device (Entry::FreezeChildren: it never changes), so the next open of that
+  // folder takes no lock and allocates nothing. A new or removed device or link changes tree_version_.
+  struct Last {
+    uint64_t version = 0;
+    std::string path;
+    Entry* entry = nullptr;
+  };
+  static thread_local Last last;
+  const uint64_t version = tree_version_.load(std::memory_order_acquire);
+  if (last.version == version && last.path == path) return last.entry;
+
   auto global_lock = global_critical_region_.Acquire();
 
   // Resolve relative paths
@@ -158,6 +179,11 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
     }
   }
 
+  if (entry && entry->frozen()) {
+    last.version = version;
+    last.path.assign(path);
+    last.entry = entry;
+  }
   return entry;
 }
 

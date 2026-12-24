@@ -30,6 +30,7 @@
 #include "me3_native_setters.h"
 #include "me3_watch.h"
 
+REXCVAR_DECLARE(bool, me3_constants_skip_same);
 REXCVAR_DEFINE_BOOL(me3_native_mesh_params, false, "ME3/Performance",
                     "Per-mesh shader parameters (matrices, bounds, facing) set by short native functions that read only "
                     "what the shader uses (same device bytes). A/B 232")
@@ -173,6 +174,14 @@ Left SetMesh(PPCContext& ctx, uint8_t* base) {
   g_uploads = 0;
 }
 
+// The checks: with me3_constants_skip_same ours marks no constants that stay the same (device +0 vertex, +8 pixel), the game's code marks
+// them all. Marks only the game set are taken over into 'ours'; one that only ours set stays a difference.
+inline void ForgiveSkippedMarks(uint8_t* ours, const uint8_t* game) {
+  static const bool skip = REXCVAR_GET(me3_constants_skip_same);
+  for (int i = 0; skip && i < 16; ++i)
+    if (!(ours[i] & ~game[i])) ours[i] = game[i];
+}
+
 // As me3_native_setters_check: native, then the game's own on the same start. The setters it calls keep their own buffers.
 constexpr uint32_t kDeviceBytes = 0x3680, kPrivateFrom = 0x2B00, kPrivateTo = 0x2F80;  // other threads write the gap
 [[gnu::noinline, gnu::cold]] void Check(PPCContext& ctx, uint8_t* base, Slot slot, Left (*native)(PPCContext&, uint8_t*),
@@ -193,6 +202,7 @@ constexpr uint32_t kDeviceBytes = 0x3680, kPrivateFrom = 0x2B00, kPrivateTo = 0x
   ++c.by[left];
   if (left == kNative) {
     ++c.checked;
+    ForgiveSkippedMarks(after, at);
     uint32_t k = 0;
     while (k < kDeviceBytes && (at[k] == after[k] || (k >= kPrivateFrom && k < kPrivateTo))) ++k;
     if (k < kDeviceBytes) {

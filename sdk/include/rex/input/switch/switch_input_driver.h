@@ -58,6 +58,7 @@ class SwitchInputDriver final : public InputDriver {
   // Holds libnx types, which stay out of this header: switch.h declares global
   // Thread, Mutex and Event types.
   struct Slot;
+  struct RumbleThread;  // input_rumble_async
 
   // All of these require mutex_.
   Slot* FindSlot(DeviceId id);
@@ -69,6 +70,7 @@ class SwitchInputDriver final : public InputDriver {
 
   std::mutex mutex_;
   std::array<std::unique_ptr<Slot>, kSlotCount> slots_;
+  std::unique_ptr<RumbleThread> rumble_;  // null: vibration is sent on the calling thread
   uint32_t connection_counter_ = 0;
   bool initialized_ = false;
   std::atomic<rex::ui::Window*> window_ui_{nullptr};

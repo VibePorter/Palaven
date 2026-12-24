@@ -261,6 +261,8 @@ namespace plume {
 
     static Deko3DShaderCacheLookup g_cacheLookup;
     static Deko3DShaderCacheStore g_cacheStore;
+    static void (*g_compileTrace)(const Deko3DCompileTrace &) = nullptr;
+    void SetDeko3DCompileTrace(void (*callback)(const Deko3DCompileTrace &)) { g_compileTrace = callback; }
     void SetDeko3DShaderCache(Deko3DShaderCacheLookup lookup, Deko3DShaderCacheStore store) {
         g_cacheLookup = std::move(lookup);
         g_cacheStore = std::move(store);
@@ -2092,6 +2094,17 @@ namespace plume {
             // Port 564: stored before the waiting thread wakes, so the same miss queued behind it reads it.
             if (recheck && r.ok && !r.dksh.empty() && g_cacheStore)
                 g_cacheStore(job->key, r.dksh);
+            Deko3DCompileTrace trace;  // copied now: the job is the waiting thread's, gone once it is done
+            if (g_compileTrace) {
+                trace.key = job->traceKey;
+                trace.stage = uint32_t(job->stage);
+                if (job->name)
+                    trace.name = *job->name;
+                trace.source = *job->source;
+                trace.ms = double(armTicksToNs(armGetSystemTick()) - t0) / 1e6;
+                trace.drawWaited = job->drawWaits;
+                trace.ok = r.ok;
+            }
             {
                 std::lock_guard<std::mutex> lock(compileMutex);
                 job->ok = r.ok;
@@ -2100,6 +2113,8 @@ namespace plume {
                 job->done = true;
             }
             compileDone.notify_all();
+            if (g_compileTrace)
+                g_compileTrace(trace);
         }
         uam::shutdown();
         std::lock_guard<std::mutex> lock(compileMutex);
@@ -2113,8 +2128,10 @@ namespace plume {
     void Deko3DSetBackgroundThread(bool background) { t_backgroundThread = background; }
 
     bool Deko3DDevice::compile(DkStage stage, const std::string &source, std::vector<uint8_t> &dksh, std::string &log,
-                               uint64_t key) {
+                               uint64_t key, const std::string *name, uint64_t traceKey) {
         CompileJob job;
+        job.name = name;
+        job.traceKey = traceKey;
         job.stage = stage;
         job.source = &source;
         job.dksh = &dksh;
@@ -2273,7 +2290,7 @@ namespace plume {
                 std::string log;
                 // Port 564: with its key under compileRecheck; the uam thread then stores it (or reads it from the cache).
                 const bool recheck = g_deko3dOptions.compileRecheck;
-                if (!compile(shader->stage, source, dksh, log, recheck ? key : 0)) {
+                if (!compile(shader->stage, source, dksh, log, recheck ? key : 0, &shader->name, key)) {
                     g_deko3dStats.shaderCompileFailures++;
                     static std::atomic<uint32_t> logged{0};
                     if (logged.fetch_add(1) < 32)
@@ -2298,6 +2315,26 @@ namespace plume {
         std::lock_guard<std::mutex> lock(shader->mutex);
         shader->known[specKey] = out;
         return out;
+    }
+
+    bool Deko3DDevice::preloadVariant(uint64_t key, std::vector<uint8_t> &dksh) {
+        {
+            std::lock_guard<std::mutex> lock(variantMutex);
+            if (variants.find(key) != variants.end())
+                return true;
+        }
+        if (!g_cacheLookup || !g_cacheLookup(key, dksh))
+            return false;
+        auto fresh = std::make_unique<Deko3DShaderVariant>();
+        fresh->valid = loadCode(dksh, fresh->shader, "prepared");
+        if (!fresh->valid)
+            return false;
+        g_deko3dStats.shaderCacheHits++;
+        std::lock_guard<std::mutex> lock(variantMutex);
+        auto &slot = variants[key];
+        if (!slot)
+            slot = std::move(fresh);
+        return true;
     }
 
     // ---- samplers

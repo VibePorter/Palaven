@@ -20,6 +20,7 @@
 #include <rex/filesystem/device.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/host_path_file.h>
+#include <rex/filesystem/devices/pack_device.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/logging.h>
 #include <rex/memory.h>
@@ -299,6 +300,14 @@ void MaybeSummaryIo(uint64_t now_us) {
       "files with a window",
       d.misses_in_dry, d.stats_in_sd, d.swept_in_sd, paths.inputs_in_tree, d.hits,
       d.filled, d.direct, d.bytes_ram / (1024.0 * 1024.0), window.live_windows);
+  // ME3 (2026-12-24, filesystem_pack_window_kb): the asset packs (the console's game data).
+  if (const auto pack = rex::filesystem::TakePackReadStats(); pack.reads) {
+    REXKRNL_INFO(
+        "[io] pack: {} reads of {:.1f} MB by the game, {} of them from the window; {} from the card, {:.1f} MB in "
+        "{:.1f} ms",
+        pack.reads, pack.bytes / (1024.0 * 1024.0), pack.from_window, pack.card_calls,
+        pack.card_bytes / (1024.0 * 1024.0), pack.card_us / 1000.0);
+  }
   // ME3 (2026-12-13, port 218, filesystem_keep_open): since startup.
   const auto keep = rex::filesystem::ReadStatsKeepOpen();
   REXKRNL_INFO(

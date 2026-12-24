@@ -114,6 +114,12 @@ class Entry {
   bool is_read_only() const;
 
   Entry* GetChild(const std::string_view name);
+  // ME3 (2026-12-24, filesystem_name_index): for a device whose tree never changes again (the asset pack). Sorts the
+  // names of this directory and every one below it by hash, so GetChild finds one without the global lock and without
+  // looking at every child. Whoever still changes children_ afterwards calls ThawChildren on that directory first.
+  void FreezeChildren();
+  void ThawChildren() { child_index_.reset(); }
+  bool frozen() const { return child_index_ != nullptr; }
   /// Walks @p path component-by-component starting from this entry.
   /// Returns this entry when @p path is empty (i.e. zero path components),
   /// nullptr if any intermediate component does not exist.
@@ -177,6 +183,8 @@ class Entry {
   uint64_t access_timestamp_;
   uint64_t write_timestamp_;
   std::vector<std::unique_ptr<Entry>> children_;
+  // FreezeChildren: (hash of the lower-case name, index in children_), sorted; null = not frozen.
+  std::unique_ptr<std::vector<std::pair<uint32_t, uint32_t>>> child_index_;
   bool delete_on_close_ = false;
   bool times_pending_ = false;  // ME3 port 548: made from a quick listing, LoadTimes not called yet
 };

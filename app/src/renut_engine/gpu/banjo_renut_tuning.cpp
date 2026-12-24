@@ -504,6 +504,11 @@ REXCVAR_DEFINE_INT32(banjo_renut_ab_target, 0, "Banjo",
                      "261 the fight parts, 256-260; 262 the same in 6 s halves with the CPU times, for a fight (ME3 2026-12-23, B88). "
                      "263 me3_sound_native (ME3 2026-12-23): the sound engine's hot loops; 264 the same, timed like 262. "
                      "265 me3_own_visibility_doors, 266 me3_own_visibility_quick (ME3 2026-12-23): less popping; 268 me3_own_visibility_lead; 267 all three. "
+                     "269 me3_actor_updates, 270 me3_loop_prefetch (ME3 2026-12-24): the loops over actors and textures; 273 me3_actor_ticks; 271 all three; 272 all three, timed like 262. "
+                     "274 me3_zero_level_cards, 275 me3_kick_clean_direct, 276 me3_card_blocks (ME3 2026-12-24): our draw thread; 277 all three. "
+                     "278 me3_particles_second_helper, 279 me3_particles_alone_us (ME3 2026-12-24): waking the particle helper; 280 both. "
+                     "281 me3_static_helper_rest_ms (ME3 2026-12-24): the static-list helper rests while the render thread has time to spare. "
+                     "282 me3_pose_native (ME3 2026-12-24): animations decoded four bones at a time; 283 me3_pose_buffers: pose jobs keep their memory; 284 both. "
                      "254 (ME3 2026-12-23, B85) rotates 251/239/252/247/255/238, 3.3 minutes a round, with the CPU time of the "
                      "game's render and game threads: '[me3-ab]' lines. "
                      "Otherwise the part is "
@@ -762,14 +767,17 @@ struct Stats {
   // 262 (ME3 2026-12-23, B88): only the fight parts (261), in short halves, because a fight changes all the time.
   static constexpr Part kB88 = {261, 6, 1};
   static constexpr Part kSound = {263, 6, 1};  // 264 (2026-12-23): the sound engine's loops, timed the same way
-  const Part &TimedPart(int configured) const { return configured == 262 ? kB88 : configured == 264 ? kSound : kB85[b85_step % 6]; }
+  static constexpr Part kLoops = {271, 6, 1};  // 272 (2026-12-24): the loops over actors and textures
+  const Part &TimedPart(int configured) const {
+    return configured == 262 ? kB88 : configured == 264 ? kSound : configured == 272 ? kLoops : kB85[b85_step % 6];
+  }
   unsigned b85_step = 0;    // two halves a step
   bool b85_second = false, b85_counting = false;
   double b85_cpu[2] = {-1.0, -1.0};
   int B85FirstHalf() const { return int((b85_step ^ b85_step / 6) & 1) ^ 1; }
   void B85(std::chrono::steady_clock::time_point now, int configured);
   int Target(int configured) const {
-    if (configured == 254 || configured == 262 || configured == 264) return TimedPart(configured).target;
+    if (configured == 254 || configured == 262 || configured == 264 || configured == 272) return TimedPart(configured).target;
     constexpr int targets[] = {193, 194, 191, 189, 190, 196, 201, 202, 205};
     constexpr int b81[] = {225, 208, 211, 222, 219, 220, 223, 212};  // ME3 (2026-12-22): all together, then one by one
     if (configured == 224) return b81[sweep_report % 8];
@@ -885,6 +893,26 @@ const char *AbName(int target) {
   case 266: return "me3_own_visibility_quick";  // ME3 (2026-12-23)
   case 268: return "me3_own_visibility_lead";  // ME3 (2026-12-23)
   case 267: return "less popping, 265, 266, 268";  // ME3 (2026-12-23)
+  case 269: return "me3_actor_updates";  // ME3 (2026-12-24)
+  case 270: return "me3_loop_prefetch";  // ME3 (2026-12-24)
+  case 271: return "actor and texture loops, 269, 270, 273";  // ME3 (2026-12-24)
+  case 273: return "me3_actor_ticks";  // ME3 (2026-12-24)
+  case 274: return "me3_zero_level_cards";  // ME3 (2026-12-24)
+  case 275: return "me3_kick_clean_direct";  // ME3 (2026-12-24)
+  case 276: return "me3_card_blocks";  // ME3 (2026-12-24)
+  case 277: return "draw thread, 274-276";  // ME3 (2026-12-24)
+  case 278: return "me3_particles_second_helper";  // ME3 (2026-12-24)
+  case 279: return "me3_particles_alone_us";  // ME3 (2026-12-24)
+  case 280: return "particle helper wakes, 278 and 279";  // ME3 (2026-12-24)
+  case 281: return "me3_static_helper_rest_ms";  // ME3 (2026-12-24)
+  case 282: return "me3_pose_native";  // ME3 (2026-12-24)
+  case 283: return "me3_pose_buffers";  // ME3 (2026-12-24)
+  case 284: return "poses, 282 and 283";  // ME3 (2026-12-24)
+  case 285: return "me3_level_unload";  // ME3 (2026-12-24)
+  case 286: return "me3_gc_mark";  // ME3 (2026-12-24)
+  case 287: return "me3_gc_list";  // ME3 (2026-12-24)
+  case 288: return "me3_gc_no_wait";  // ME3 (2026-12-24)
+  case 289: return "me3_gc_min_gap_s";  // ME3 (2026-12-24)
   case 239: return "me3_own_visibility";  // ME3 (2026-12-23)
   case 199: return "me3_occlusion_early";
   case 202: return "me3_delta_fold40";
@@ -984,7 +1012,7 @@ void StatsGameFrame() {
   const int configured = REXCVAR_GET(banjo_renut_ab_target);
   const int target = g_stats.Target(configured);
   const double since = std::chrono::duration<double>(now - g_stats.last_report).count();
-  if (configured == 254 || configured == 262 || configured == 264) {
+  if (configured == 254 || configured == 262 || configured == 264 || configured == 272) {
     g_stats.B85(now, configured);
   } else if (configured == 195 || configured == 203 || configured == 206 || configured == 224 || configured == 230 || configured == 236) {
     // Each target gets both orders in two complete rotations.
@@ -1056,7 +1084,7 @@ void StatsGameFrame() {
                                   g_tex_cards[3].exchange(0, std::memory_order_relaxed))
                     : std::string());
   }
-  if (target && configured != 254 && configured != 262 && configured != 264) {
+  if (target && configured != 254 && configured != 262 && configured != 264 && configured != 272) {
     const Stats::Half &on = g_stats.halves[1], &off = g_stats.halves[0];
     auto line = [](const Stats::Half &h) {
       return fmt::format("{:.2f} fps, render thread {:.2f} ms a frame, GPU {:.2f} ms a frame ({:.0f} s)",
@@ -1307,6 +1335,10 @@ bool Me3AbTargetOn(int target) {
   if (off == 251) return target < 238 || (target > 250 && target != 255);
   if (off == 261) return target < 256 || target > 260;
   if (off == 267) return target != 265 && target != 266 && target != 268;
+  if (off == 271) return target != 269 && target != 270 && target != 273;
+  if (off == 277) return target < 274 || target > 276;
+  if (off == 280) return target != 278 && target != 279;
+  if (off == 284) return target != 282 && target != 283;
   if (off == 252) return !(target >= 240 && target <= 242) && target != 247;
   if (off == 253) return !(target >= 243 && target <= 245) && target != 249 && target != 250;
   return off != target && off != 225 && !(off == 237 && target >= 232 && target <= 235);

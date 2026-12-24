@@ -59,6 +59,11 @@ medians: differences of a few tenths of a millisecond are noise. Remove the line
 | 263 | `me3_sound_native` |
 | 265, 266, 268 | `me3_own_visibility_doors`, `me3_own_visibility_quick`, `me3_own_visibility_lead`; 267 = all three |
 | 236 | a sweep: 237, 235, 234, 232, 233 in turn, 40 s each (a round takes 200 s) |
+| 269, 270, 273 | `me3_actor_updates`, `me3_loop_prefetch`, `me3_actor_ticks`; 271 = all three |
+| 274, 275, 276 | `me3_zero_level_cards`, `me3_kick_clean_direct`, `me3_card_blocks`; 277 = all three |
+| 278, 279, 281 | `me3_particles_second_helper`, `me3_particles_alone_us`, `me3_static_helper_rest_ms`; 280 = 278 and 279 |
+| 282, 283 | `me3_pose_native`, `me3_pose_buffers`; 284 = both |
+| 285 - 289 | `me3_level_unload`, `me3_gc_mark`, `me3_gc_list`, `me3_gc_no_wait`, `me3_gc_min_gap_s` |
 
 254 (a sweep of 251, 239, 252, 247, 255 and 238, about 3.3 minutes a round), 262 (261) and 264 (263) also log `[me3-ab]`
 lines with the CPU time of the game's own threads. These show a gain even where the frame cap hides it.
@@ -76,6 +81,16 @@ what you are after.
 `me3_hitch_ms = 100` logs every frame of 100 ms or more with what each thread was doing (`[hitch]`), and long waits for
 textures (`[tex-wait]`). `me3_frame_trace = 30` logs the frame time and draws of every 30 frames (`[trace]`).
 
+`switch_profile_long_frame_ms = 80` records what every thread did in each frame of 80 ms or more, at most 8 a minute, in
+`logs/rex/rex_long_frames.log`. Read it with the ELF of the same NRO:
+
+```sh
+python3 tools/me3/long_frames_report.py logs/rex/rex_long_frames.log --elf out/deployments/<sha>/me3.elf
+```
+
+`me3_gc_times = true` logs what each garbage collection and level removal cost and who asked for it (`[gc]`, `[level-unload]`), `me3_loading_log = true`
+the parts of a load (`[loading]`).
+
 ## Checking a change on PC
 
 Speed is measured on the console; the PC build checks that a change is **correct**. A check mode runs the game's code
@@ -83,7 +98,9 @@ next to the new code and counts the differences, which must be 0: `me3_prepass_b
 `me3_light_lists_check`, `me3_native_setters_check`, `me3_native_mesh_params_check`, `me3_native_material_check`,
 `me3_native_umbra_tests_check`, `me3_umbra_shapes_check`, `me3_object_table_check`, `me3_static_prepass_check`,
 `me3_static_base_check`, `me3_static_light_check`, `me3_static_helper_check`, `me3_particles_live_copy_check`,
-`me3_particle_verts_check`, `me3_particles_check_verify`, `me3_texture_update_check`, `me3_sound_native = 2`. They are slow: use them for this only.
+`me3_particle_verts_check`, `me3_particles_check_verify`, `me3_texture_update_check`, `me3_actor_updates_check`,
+`me3_actor_ticks_check`, `me3_pose_native_check`, `me3_pose_buffers_check`, `me3_loading_check`, `me3_card_blocks_check`,
+`me3_level_unload_check`, `me3_gc_mark_check`, `me3_gc_list_check`, `me3_sound_native = 2`. They are slow: use them for this only.
 
 `tools/me3/smoke/` runs the PC build (`out\pc\sa2.exe`) by itself, muted, with its own empty user data, so your
 careers are not touched. Runs land in `out\validation\`.
@@ -93,6 +110,13 @@ careers are not touched. Runs land in `out\validation\`.
 powershell -File tools\me3\smoke\newgame.ps1 -ExtraArguments '--me3_base_batch=true','--me3_base_batch_check=true'
 # Resume a copy of one save and stand still
 powershell -File tools\me3\smoke\resume.ps1 -Save <...\career\Save_0006.xbsav>
+```
+
+`saves.ps1` does this for a list of saves with the settings of a console `me3.toml`, several at a time, and
+`saves_report.py` sums up the logs:
+
+```powershell
+powershell -File tools\me3\smoke\saves.ps1 -List <file: "name|mode|save.xbsav" a line> -Out results.txt -Toml <me3.toml>
 ```
 
 `-Slot 1`, `-Slot 2`, `-Slot 3` run up to three of these side by side.

@@ -47,8 +47,8 @@ The game is ME3 at **TU6 (v0.0.6.14)**, XDK 2.0.20764, image base `0x82000000`. 
 > Work in progress. There is no download and no supported install path yet: you build it yourself.
 > The PC build is the logic-check target; Switch builds run on hardware and in Ryujinx. Expect rough edges.
 
-**Speed is still the main open problem, but it is much better.** The game targets 30 fps. A demanding test spot in the Earth
-prologue now runs above that; big fights still dip below it. Measured in December 2026 on a handheld console (CPU 1020,
+**Speed is much better than a week ago.** The game targets 30 fps. A demanding test spot in the Earth prologue, a big fight
+and the Menae mission now run above that most of the time; single long frames (stutters) are what is left. Measured in December 2026 on a handheld console (CPU 1020,
 GPU 460.8, memory 1600 MHz, 4 cores) with the 3D scene at **640x360**, upscaled to 720p, and motion
 blur off; a higher scene resolution needs more GPU time:
 
@@ -58,14 +58,25 @@ blur off; a higher scene resolution needs more GPU time:
 | B83 | ~25.8 | hidden objects skipped (Umbra), static meshes drawn in groups, native setters |
 | B85 | 32.1 | our own visibility search instead of Umbra, our own renderer for static meshes, particles on two cores |
 | B87 | 38.0 (slightly lighter view; 26.2 with the new parts off) | the game no longer waits for the GPU's occlusion answers |
+| B91 | 41.5-44.5 | faster translated code, a lighter draw thread, fewer wake-ups between threads |
 
 | Build | In a big fight | What was added |
 | :--- | :--- | :--- |
 | B88 with its new parts off | 27.7 fps | |
 | B88 | 31.3 (a quarter of the measured stretches still under 30) | cheaper scripts, animation and particle checks |
+| B90 | 37.1 (no 10-second stretch under 30) | animations decoded by native code, fewer cache misses, a second particle helper, decoded sounds kept |
 
-B89 adds the sound engine's hot loops in native code: its thread needs 23-24 % less CPU time (about 12 % of a core in that
-fight), but the gain in fps is too small to tell from the noise.
+The Menae mission (Palaven's moon), about eight minutes played freely on B93: 41.9 fps on average, 31.4 in the slowest ten seconds,
+with the 3D scene at 360p. At 480p, on B94, it was 36.1 and 26.4.
+These are separate sessions played by hand, so small differences between builds mean nothing.
+
+**Stutters:** in those eight minutes ten frames took longer than 80 ms. Four of them were interface screens being built for the
+first time, one a change of area. Collecting unused objects ("garbage collection") still takes about 30 ms each time; its marking
+step went from 31 to 17 ms in B93, and removing a streamed level from about 18 ms (one measurement) to 3. B94 waits up to 20 seconds
+with collections nothing depends on: on Menae they went from 4.3 to 3.0 a minute.
+
+**Loading:** the start is several seconds shorter since B90 (failed file searches took 5.4 s, now 0.03; name searches about 3 s,
+now 0.24).
 
 These parts are **off by default** until they are proven. To get the speeds above, paste
 [this block of settings](docs/configuration.md#all-of-it-to-paste) into `me3.toml`. What else does not work yet is in [Known issues](docs/known-issues.md).
@@ -81,10 +92,12 @@ These parts are **off by default** until they are proven. To get the speeds abov
 | 🧱 | **Own static mesh renderer** | Depth, main colour and sunlight passes of the static world drawn by native code, prepared on a second core (experimental, off by default) |
 | 🔥 | **Hot natives + PGO** | C++ versions of hot game code (render thread, scripts, particles, sound), profile-guided builds |
 | 🧵 | **More cores used** | Static mesh lists and particles prepared beside the game's own threads (experimental, off by default) |
-| 🌊 | **Fewer hitches** | New textures uploaded over several frames, compiled shaders kept in RAM, pipelines built ahead |
+| 🌊 | **Fewer hitches** | New textures uploaded over several frames, compiled shaders kept in RAM, pipelines built ahead, shorter garbage collections (the last one off by default) |
+| 💿 | **Faster loading** | Our own LZX decoder, bigger reads fetched ahead, indexed file and name searches |
+| 🔊 | **Louder sound** | 6 dB more, with the loudest peaks rounded off (`audio_output_gain`) |
 | 🎮 | **Switch button glyphs** | Xbox button icons and prompts replaced, including the conversation interrupts (LT/RT → ZL/ZR) |
 | 🎯 | **Gyro aiming** | Hold ZL and aim with motion; option rows in *Options → Controller* |
-| 📳 | **Rumble** | The game's vibration on the Switch controllers |
+| 📳 | **Rumble** | The game's vibration on the Switch controllers, sent by its own thread |
 | 🧬 | **ME2 character import** | Put ME2 saves (PC or Xbox 360) in a folder and use the game's own *Import ME2 Character* |
 | 🖥️ | **Graphics options in the game** | Frame cap, resolution, motion blur and depth of field in *Options → Graphics* |
 | 📴 | **Made for offline play** | Online menu entries hidden, the wait for EA's servers cut short; the main menu's monitors show your own campaign |
@@ -114,6 +127,11 @@ Problems found in logs, RenderDoc captures and reports from play.
 | 🧬 | Imported Shepard's name shown as squares | ME3 reads the imported first name with its bytes swapped | corrected during the import |
 | 🪨 | Flickering rocks in London (PC) | Meshes with one colour for all their vertices lost it | the colour is kept |
 | ⬛ | Black screen at start, now and then | The console refused a memory mapping and the renderer retried for ever | the block is mapped in pieces (not seen again since, so not proven) |
+| 🪐 | Black planets on the galaxy map (seen fixed on the PC) | Our own filter for small lights also dropped the light of small moving objects | the filter is for static meshes only |
+| 🌿 | Black squares on the bushes in Shepard's dream | The shader translator skipped `getGradients` | translated, and so are stored gradients |
+| 📚 | 630 shaders missing from the conversion | Eleven packages have a byte-swapped header and were taken for uncompressed files | the scanner reads them |
+| 💾 | The picture stood still while the game saved its settings | One file and one commit per setting, on the game's own thread | written by a thread of its own (`profile_settings_async`) |
+| 🧭 | Hidden menu entries and the 480p title scene lost with the native script interpreter | It ran some calls past the menu hooks | those calls go through the hooks |
 | 💬 | Paragon interrupt prompt hard to see | The conversation wheel tints it to one flat colour | bright letters on a blue glow |
 
 </div>
@@ -154,6 +172,7 @@ sdmc:/switch/me3-nx/
   ├── deko3d_shaders.bin (+ .idx)    ← precompiled shader variants (from your game)
   ├── deko3d_shaders.pack            ← (optional) the same variants, kept in RAM: fewer stalls
   ├── pipeline_seed.bin              ← (optional) pipelines to build ahead
+  ├── game_overlay/                  ← (optional) files laid over the game's (`game_overlay_root`)
   ├── game_root/                     ← your game: both discs merged, TU6's default.xexp
   ├── update/                        ← the rest of TU6
   ├── dlc/                           ← your DLC packages
@@ -264,9 +283,10 @@ hidden ([docs/configuration.md](docs/configuration.md)).
 <details>
 <summary><b>Is it full speed?</b></summary>
 
-Not everywhere: see [Status](#-status). With [the experimental settings](docs/configuration.md#all-of-it-to-paste) on and
-the 3D scene at 360p, the Earth prologue holds 30 fps most of the time, but big fights can still drop to the mid
-twenties; other missions are not measured with the newest builds yet. Without them, busy places stay well below 30.
+Mostly: see [Status](#-status). With [the experimental settings](docs/configuration.md#all-of-it-to-paste) on and
+the 3D scene at 360p, the Earth prologue, a big fight there and the Menae mission stayed above 30 fps in every measured
+ten seconds, with single stutters in between. Other missions are not measured with the newest builds yet. Without these
+settings, busy places stay well below 30.
 </details>
 
 <details>
@@ -289,13 +309,18 @@ Ryujinx is for testing and debugging; the console is the target. It needs a few 
 | An object missing for a moment | a side effect of the experimental visibility settings: try `me3_occlusion_no_wait = false`, then `me3_own_visibility = false` |
 | Missions, triggers or conversations stuck | try `me3_script_native = 0`, and please report it |
 | Things appear late behind doors or on turns | the four [popping settings](docs/configuration.md#experimental-performance) (`me3_own_visibility_doors` and the ones next to it) |
-| Crackling or wrong sound | try `me3_sound_native = 0` |
+| Crackling or wrong sound | try `me3_sound_native = 0`; too loud or too quiet: `audio_output_gain` |
+| Characters twisted, frozen or jumping | try `me3_pose_native = false`, then `me3_pose_buffers = false` |
+| A crash or vanished objects some minutes into play | try `me3_gc_mark = false`, and please report it |
+| A scene or a load that stands still, or memory running out | try `me3_gc_min_gap_s = 0.0`, and please report it |
 | Anything else | [known issues](docs/known-issues.md), then [what to attach to a report](docs/debugging.md#before-reporting-an-issue) |
 
 ## 🧭 What is next
 
-- **Speed:** less work for the game thread and the sound engine, until big fights hold 30 fps too.
-- **Freezes** of several seconds: find the cause.
+- **Stutters:** interface screens built for the first time, and what is left of a garbage collection (about 34 ms: marking the
+  objects in use 22, telling the others to go 8).
+- **Speed:** the missions not measured yet, with less work for the game thread.
+- **Freezes** of several seconds, reported on older builds: find the cause if they come back.
 - **Story blockers** reported by a tester, such as the last run in London ([known issues](docs/known-issues.md#game)).
 - **Settings profiles** made for ME3, and a build from a fresh clone, step by step.
 
@@ -316,6 +341,8 @@ Dates are 2026.
 - **23 Dec:** our own visibility search and static mesh renderer, work moved to other cores, native scripts and sound
   loops: the same spot reaches 38 fps, a big fight 31. The black squares on the bushes in Shepard's dream are fixed, and
   less pops in behind doors and on turns.
+- **24 Dec:** native animation decoding and fewer cache misses: the fight reaches 37 fps, the Earth spot about 44. Loads get
+  shorter, the sound louder, the planets their light back; garbage collections and level changes stutter less.
 
 ## 📚 Documentation
 

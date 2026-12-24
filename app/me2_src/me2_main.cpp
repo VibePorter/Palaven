@@ -312,6 +312,8 @@ class Me2App : public rex::ReXApp {
            "me3_static_light = false\n"
            // ME3 (2026-12-23): those lists made by a helper thread (me3_static_helper.cpp), PC only so far (A/B 247).
            "me3_static_helper = false\n"
+           // ME3 (2026-12-24): that helper rests while UE3's render thread has this many ms to spare (A/B 281). 0 = never.
+           "me3_static_helper_rest_ms = 0.0\n"
            // ME3 (2026-12-23): only live particles copied for the renderer (me3_particles.cpp), PC only so far (A/B 243).
            "me3_particles_live_copy = false\n"
            // ME3 (2026-12-23): effects updated on two cores (me3_particles_parallel.cpp), PC only so far (A/B 244).
@@ -322,6 +324,25 @@ class Me2App : public rex::ReXApp {
            "me3_particle_verts = false\n"
            // ME3 (2026-12-23): the texture streaming update without its wait (me3_texture_update.cpp), PC only so far (A/B 250).
            "me3_texture_update = false\n"
+           // ME3 (2026-12-24): fewer cache misses in the loops over actors and textures (me3_actor_updates.cpp; A/B 269, 270).
+           "me3_actor_updates = false\n"
+           "me3_loop_prefetch = false\n"
+           // ME3 (2026-12-24): no calls for actors whose tick does nothing (me3_actor_ticks.cpp; A/B 273).
+           "me3_actor_ticks = false\n"
+           // ME3 (2026-12-24): removing a streamed level, references by a list per class (me3_level_unload.cpp; A/B 285).
+           "me3_level_unload = false\n"
+           // ME3 (2026-12-24): garbage collection, own marking (me3_gc_mark.cpp; A/B 286).
+           "me3_gc_mark = false\n"
+           // The walks after it from a list, and no wait for the GPU at the end (me3_gc_delete.cpp; A/B 287, 288).
+           "me3_gc_list = false\nme3_gc_no_wait = false\n"
+           // Collections in a row become one: seconds between two, 0 = off (me3_gc_delay.cpp; A/B 289).
+           "me3_gc_min_gap_s = 0.0\nme3_gc_delay_free_mb = 64\n"
+           // ME3 (2026-12-24): animations decoded by our own code, pose jobs keep their memory (me3_pose_native.cpp, me3_pose_buffers.cpp; A/B 282, 283).
+           "me3_pose_native = false\nme3_pose_buffers = false\n"
+           // ME3 (2026-12-24): our draw thread (work/me3_perf_map/draw_thread_1224.md; A/B 274, 275, 276).
+           "me3_zero_level_cards = false\nme3_kick_clean_direct = false\nme3_card_blocks = false\n"
+           // ME3 (2026-12-24): waking the particle helper and setting events without losing the core or sleeping (A/B 278-280).
+           "me3_particles_second_helper = false\nme3_particles_alone_us = 0\nthread_event_set_lockfree = false\n"
            // ME3 (2026-12-23): the game's occlusion reads never wait for the GPU (me3_occlusion_queries.cpp), PC only so far (A/B 255).
            "me3_occlusion_no_wait = false\n"
            // ME3 (2026-12-23): UE3's one-colour vertex stream reaches every vertex (render/draw.cpp; London rocks flickered).
@@ -346,6 +367,7 @@ class Me2App : public rex::ReXApp {
            "me3_ring_relaxed_wake = false\nme3_native_setters = false\nme3_native_mesh_params = false\nme3_native_umbra_tests = false\nme3_native_material = false\nme3_constants_skip_same = false\nme3_blocks_skip_same = false\n"
            "me3_register_cache = false\nme3_register_cache_verify = true\n"
            "me3_validate_root = true\nme3_module_errors = true\nme3_stfs_eof = true\n"
+           "audio_output_gain = 2.0\n"  // 2026-12-24, port 933: +6 dB, the tester found the sound too quiet
            "me3_physical_one_lock = true\n"
            "me3_snan_copies = false\n"
            "me3_commit_first_touch = true\n"      // 2026-12-19, port 960
@@ -355,6 +377,9 @@ class Me2App : public rex::ReXApp {
            "xma_frame_guard = true\n"
            "me3_offline_ui_cancel = false\n"
            "me3_connection_ready_timeout_ms = 10000\n"
+           // ME3 (2026-12-24): name searches of a start, the texture wait of a load (me3_loading.cpp, me3_perf_map/loading_1224.md).
+           "me3_export_index = true\nme3_native_index = true\n"
+           "me3_texture_wait_ms = 2\nme3_texture_wait_frame_ms = 100\n"
            "me3_hide_communicating = false\n"
            "me3_offline_menu = false\n"
            "me3_motion_blur_shader_disable = true\n"
@@ -373,6 +398,7 @@ class Me2App : public rex::ReXApp {
            "me3_dksh_ram = true\nme3_pipeline_seed = \"pipeline_seed.bin\"\n"
            "me3_title_hd = true\nme3_title_hd_height = 480\n"  // 2026-12-18: main-menu scene at 480p at least (sa2_render_height_* is 360)
            "me3_switch_button_icons = true\n"
+           "input_rumble_async = true\n"  // 2026-12-24: the vibration request off the game thread (0.18 ms in B89's fights)
            "me3_interrupt_paragon_colour = true\n"  // 2026-12-22: ZL keeps letters + glow (was one flat cyan)
            "me3_switch_start_prompt = true\n"
            "me3_switch_controller_label = true\n"
@@ -382,13 +408,19 @@ class Me2App : public rex::ReXApp {
            // Switch: #754 native constants (PC 38/40), native LZX (PC 39), compare8 (14,066 ARM64 cases), the six-channel
            // audio peak (B37: Wwise CPU 44.5 -> 35.2 %), the light-head prefetch (a prefetch only). The early-submit
            // kick stays off (B35: neutral).
-           "me3_native_constants = true\nme3_native_lzx = true\n"
+           "me3_native_constants = true\nme3_native_lzx = true\nme3_lzx_fast = true\n"
+           // ME3 (2026-12-24): the console's slow startup opens and the many small reads (work/me3_perf_map/reads_1224.md).
+           "filesystem_pack_window_kb = 256\nfilesystem_name_index = true\n"
+           "me3_shader_prep_direct = true\nme3_shader_prep_priority = 62\n"
+           // The next 256 KB of a file read on and on, fetched while the game works on the current ones (same note).
+           "sa2_io_readahead = true\nsa2_io_readahead_start = 2\n"
+           "sa2_io_readahead_kb = 256\nsa2_io_readahead_max_kb = 256\n"
            "me3_delta_fold40 = false\n"
            "me3_delta_multiload = false\n"
            "me3_delta_compare8 = true\nme3_occlusion_queries_kick = false\n"
            "me3_audio_peak_neon = true\nme3_light_head_prefetch = true\n"
 #else
-           "me3_native_constants = false\nme3_native_lzx = false\n"
+           "me3_native_constants = false\nme3_native_lzx = false\nme3_lzx_fast = true\n"
            "me3_switch_start_prompt = false\n"
 #endif
            "input_xbox_layout = true\nlicense_mask = 0xFFFFFFFF\n"
@@ -786,6 +818,7 @@ class Me2App : public rex::ReXApp {
   // closed from there without exiting.
   void OnWindowFocusChanged(bool focused) override {
     if (!focused) sa2::pgo::DumpNow();
+    if (!focused) rex::system::xam::FlushProfileSettings();
     if (!focused) me2::switch_save::CommitPending();
   }
 #endif
@@ -794,6 +827,7 @@ class Me2App : public rex::ReXApp {
 #if defined(ME3_MEMORY_TRAIL)
     me3_trail::Shutdown();
 #endif
+    rex::system::xam::FlushProfileSettings();
     me2::switch_save::Shutdown();
 #if REX_PLATFORM_SWITCH
     sa2::pgo::Stop();

@@ -207,6 +207,8 @@ def main():
         run(tool('me3/stack_vectors.py'), '--gen', os.path.join(gen, 'default'))
         run(tool('me3/sound_scalar.py'), '--gen', os.path.join(gen, 'default'))
         run(tool('me3/split_particle_tick.py'), '--gen', os.path.join(gen, 'default'))
+    if GAME == 'me3':
+        run(tool('me3/native_tables.py'), '--gen', os.path.join(gen, 'default'))
     if scratch:
         print(f'post_codegen: {flavor} codegen steps done on {gen}')
         return

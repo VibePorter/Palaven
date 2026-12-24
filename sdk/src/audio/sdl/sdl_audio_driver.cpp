@@ -309,6 +309,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
   const StereoFold fold = GetStereoFold();
   const SurroundMix mix = GetSurroundMix();
   const float gain = GetOutputGain();
+  const StereoGain stereo_gain = GetStereoGain();  // port 933, stereo devices only: a 5.1 device gets no fold
   const int32_t burst = REXCVAR_GET(audio_sdl_burst_frames);
   if (burst > 1) {
     // Diagnostic: up to N frames at once, each with its release, into a private buffer SDL feeds from.
@@ -328,6 +329,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
           } else if (driver->sdl_device_channels_ == 2) {
             conversion::sequential_6_BE_to_interleaved_2_LE(driver->burst_.data() + start, buffer,
                                                             channel_samples_, fold, gain);
+            ApplyStereoGain(driver->burst_.data() + start, size_t(sample_count), stereo_gain);
           } else {
             conversion::sequential_6_BE_to_interleaved_6_LE(driver->burst_.data() + start, buffer,
                                                             channel_samples_, mix, gain);
@@ -387,6 +389,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
           case 2:
             conversion::sequential_6_BE_to_interleaved_2_LE(data, buffer, channel_samples_, fold,
                                                             gain);
+            ApplyStereoGain(data, size_t(sample_count), stereo_gain);
             break;
           case 6:
             conversion::sequential_6_BE_to_interleaved_6_LE(data, buffer, channel_samples_, mix,

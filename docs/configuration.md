@@ -74,12 +74,12 @@ Newer work, for UE3's render thread and the game thread. It is **off by default*
 setting) while it is being tested on the console. The gains are from a handheld console: the first two tables from one
 place, standing still in the Earth prologue, the third from one big fight. Gains do not simply add up.
 
-Together, the second table took that place from 26.2 to 38.0 fps, and the third the fight from 27.7 to 31.3 fps.
+Together, the second table took that place from 26.2 to 38.0 fps, and the third the fight from 27.7 to 31.3 fps. The fourth
+brought the same fight to 37.1 fps, together with parts that are on by default.
 
 #### All of it, to paste
 
-The settings of the builds in the README's tables (B87 / B88), plus B89's sound loops and the newer popping settings (tried on the PC only). For the Switch; leave them out in
-Ryujinx. If something looks or sounds wrong, switch parts off one at a time. The tests also ran with
+The settings of the newest tested build (B94). For the Switch; leave them out in Ryujinx. If something looks or sounds wrong, switch parts off one at a time. The tests also ran with
 `me3_motion_blur = false` and the 3D scene at 360p (`sa2_render_height_handheld`).
 
 ```toml
@@ -92,7 +92,7 @@ me3_umbra_retest_occluded = 4
 me3_own_visibility = true
 me3_own_visibility_new_max = 100
 me3_own_visibility_new_area = 1.0
-# Less popping behind doors and on turns: good on the PC, cost on the console not measured yet
+# Less popping behind doors and on turns: cost on the console not measured
 me3_own_visibility_doors = true
 me3_own_visibility_quick = true
 me3_own_visibility_lead = 8
@@ -109,6 +109,7 @@ me3_static_base = true
 me3_static_light = true
 me3_static_helper = true
 me3_static_helper_cores = "E:2"
+me3_static_helper_rest_ms = 4.0
 
 # Native render-thread functions
 me3_object_table = true
@@ -124,6 +125,9 @@ me3_particles_live_copy = true
 me3_particles_parallel = true
 me3_particles_parallel_pack = true
 me3_particles_parallel_cores = "A:3"
+me3_particles_second_helper = true
+me3_particles_second_cores = "6:2"
+me3_particles_alone_us = 150
 me3_particle_verts = true
 me3_texture_update = true
 
@@ -134,6 +138,29 @@ me3_anim_small_half = 0.2
 me3_byte_loops = true
 me3_script_native = 1
 me3_sound_native = 1
+me3_pose_native = true
+me3_pose_buffers = true
+me3_actor_updates = true
+me3_actor_ticks = true
+me3_loop_prefetch = true
+audio_xma_pcm_cache_kb = 16384
+audio_xma_pcm_cache_frames = 128
+profile_settings_async = true
+kernel_critsec_spin = 384
+thread_event_set_spin = 100
+thread_event_set_lockfree = true
+
+# The port's own draw thread
+me3_zero_level_cards = true
+me3_kick_clean_direct = true
+me3_card_blocks = true
+
+# Stutters: garbage collection, streamed levels
+me3_gc_mark = true
+me3_level_unload = true
+me3_gc_list = true
+me3_gc_no_wait = true
+me3_gc_min_gap_s = 20.0
 
 # The game's own FXAA off (the port's stays on)
 me3_game_aa = 0
@@ -182,6 +209,23 @@ What each one does:
 | `me3_byte_loops`, `me3_script_native` | the game's scripts: 8-byte reads in one go, a native interpreter (`1`) | |
 | `me3_sound_native` | the sound engine's mixer, pitch, filters, echo and limiter in native code (`1`) | the sound thread needs 23-24 % less CPU; no clear gain in fps |
 
+**Newer: fights, draw thread, stutters (2026-12-24)**
+
+| Key | | What was measured |
+| :--- | :--- | :--- |
+| `me3_pose_native`, `me3_pose_buffers` | character animations decoded by native code; animation jobs keep their memory | all of B90 together: the fight from 30.8 to 37.1 fps |
+| `me3_actor_updates`, `me3_actor_ticks`, `me3_loop_prefetch` | loops over actors and textures with fewer cache misses, no calls for idle actors | about 1 ms of the game thread |
+| `me3_particles_second_helper`, `me3_particles_alone_us` | a second particle helper, and none woken for batches under `150` microseconds | not timed alone |
+| `me3_static_helper_rest_ms` | the static-list helper rests while the render thread has this much time to spare | not timed alone |
+| `audio_xma_pcm_cache_kb`, `audio_xma_pcm_cache_frames` | decoded sounds are kept, so a sound played again is not decoded again | not timed alone |
+| `profile_settings_async` | the settings the game saves are written by a thread of their own | 40-48 ms, no longer in a frame |
+| `thread_event_set_lockfree`, `thread_event_set_spin`, `kernel_critsec_spin` | cheaper waking and waiting between threads. First suspect if the game hangs | not timed alone |
+| `me3_zero_level_cards`, `me3_kick_clean_direct`, `me3_card_blocks` | fewer memory checks and waits on the draw thread. Garbled textures: turn the second off first | not timed alone |
+| `me3_gc_mark` | garbage collection: the marking by native code, with the game thread helping | 31 to 17 ms a collection |
+| `me3_level_unload` | removing a streamed level | about 18 ms (one measurement) to 3 |
+| `me3_gc_list`, `me3_gc_no_wait` | deleting from a list instead of searching all objects, without waiting for the render thread | runs fine on the console; no gain measured |
+| `me3_gc_min_gap_s`, `me3_gc_delay_free_mb` | garbage collections nothing depends on wait until this many seconds after the last one (0 = off), unless less than so many MB of the game's memory are free | 4.3 to 3.0 collections a minute |
+
 `switch_guest_thread_cores` places game threads on cores by hand; the tested builds keep UE3's render thread alone on
 core 0 (`"824DFBB8:1:0,82BEC130:E:2,82F189E0:E:3"` is the start of that list: thread entry, core mask, preferred core).
 
@@ -197,6 +241,19 @@ On by default on the Switch: new textures are uploaded over several frames, and 
 | `me2_renut_upload_budget_kb` | texture upload per frame (`4096`; `0` = all at once). A new texture can be soft for a moment |
 | `me3_dksh_ram` | keep the compiled shaders in RAM, from `deko3d_shaders.pack` ([building.md](building.md#6-the-switch-nro-wsl)) |
 | `me3_pipeline_seed` | a list of pipelines to build ahead (`pipeline_seed.bin`) |
+
+### Loading and sound
+
+On by default (the read settings on the Switch only).
+
+| Key | |
+| :--- | :--- |
+| `me3_lzx_fast` | our own LZX decoder, checked against libmspack over both discs and the DLC |
+| `filesystem_pack_window_kb`, `filesystem_name_index` | bigger reads from a package, an index for file names |
+| `sa2_io_readahead` | the next part of a file fetched in the background |
+| `me3_export_index`, `me3_native_index` | indexes for the name searches at the start |
+| `me3_texture_wait_ms`, `me3_texture_wait_frame_ms` | the wait for textures at the end of a load; the loading picture moves ten times a second meanwhile |
+| `audio_output_gain` | loudness: `2.0` = 6 dB more with rounded peaks, `1.0` = as the game makes it |
 
 ### The game's own graphics features
 
@@ -218,16 +275,19 @@ On by default on the Switch: new textures are uploaded over several frames, and 
 | `me3_menu_hide_multiplayer`, `me3_menu_hide_online_settings`, `me3_pause_hide_online` | hide the online entries |
 | `me3_menu_local_ticker`, `me3_menu_campaign_war_assets` | a local main-menu ticker instead of the online one, optionally with the career's war assets |
 | `me3_hide_communicating` | hide the "Communicating" network indicator |
+| `me3_game_version` | the version line in the title screen's footer |
 
 ### Input
 
 | Key | |
 | :--- | :--- |
+| `input_rumble_async` | vibration sent by its own thread (on) |
 | `input_gyro` | `0` off, `1` while ZL is held, `2` always; also in *Options → Controller* with `me3_gyro_menu` |
 | `input_gyro_sensitivity`, `input_gyro_invert_x` / `_y` | sensitivity and axis flips |
 
 ### Logs and diagnostics
 
+`me3_shader_trace = "shader_trace"` records shader variants compiled while the game runs ([building.md](building.md#6-the-switch-nro-wsl)).
 `log_level`, `switch_profile_report` / `switch_profile_stacks` / `switch_profile_freeze_ms` (see [measuring.md](measuring.md)) and the many
 `*_diag_*` / `*_trace` / `*_check` / `*_census` keys, all off by default. Turn one on for a single run when a guide or an issue
 asks for it: most cost frame rate. A/B test keys (`banjo_renut_ab_target`) are for measurements only; remove them

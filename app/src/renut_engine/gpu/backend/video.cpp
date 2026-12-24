@@ -94,6 +94,13 @@ REXCVAR_DEFINE_BOOL(me3_renut_upload_ring_reclaim, true, "ME3/Renderer",
                     "resolve spares and is tried again, then smaller chunks (8 MB, 4 MB, the request). false: one try, "
                     "as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ME3 (2026-12-24, A/B 275): B89's fight lost ~0.8 ms a frame of the draw thread at the kicks: it woke the cleaner, then
+// waited at once for the cleaner's lock and for its last range.
+REXCVAR_DEFINE_BOOL(me3_kick_clean_direct, false, "ME3/Renderer",
+                    "With banjo_deko3d_eager_kicks (each list submitted at the kick that ends it), the draw thread cleans "
+                    "the upload ring's new bytes itself right before that submit, as deadpool_publish_all_direct does at "
+                    "the present, and does not wake the cleaner thread. The same bytes cleaned. deko3d only")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(sa2_renut_double_buffer, false, "SA2/Renderer",
                     "Renut's renderer: a swapchain of 2 images instead of 3 (input latency: a finished frame is shown at "
                     "the next refresh instead of queueing behind one already waiting). Off by default: a frame that "
@@ -1191,7 +1198,12 @@ void Video::KickLocked(bool force) {
   // The ring written up to this kick (its fills included) to the cleaner.
   uint64_t ticket = 0;
   bool stale_risk = false;  // Dunwall (2026-11-13): nothing new, but earlier ranges not clean yet (see Enqueue)
-  if (detail::UseRingCleaner()) {
+  const bool eager = banjo::renut_gpu::EagerKicksOn();
+  // ME3 (2026-12-24, me3_kick_clean_direct, A/B 275): a list that ends at this kick goes to the GPU at this kick, so its
+  // ranges are cleaned here, right before the submit; a kick that ends no list leaves them for the next one that does.
+  static const bool clean_direct = REXCVAR_GET(me3_kick_clean_direct);
+  const bool direct = clean_direct && (eager || force) && detail::UseRingCleaner() && banjo::renut_gpu::Me3AbTargetOn(275);
+  if (detail::UseRingCleaner() && !direct) {
     std::vector<UploadRing::Range> ranges;
     s.uploads[cur].HandOff(ranges);
     ticket = detail::RingCleaner::Instance().Enqueue(std::move(ranges), &stale_risk);
@@ -1230,7 +1242,6 @@ void Video::KickLocked(bool force) {
     banjo::renut_gpu::CountKickSubmit(0);
   }
   // The open list ends here when it holds enough draws; the frame goes on in a kick list of the slot.
-  const bool eager = banjo::renut_gpu::EagerKicksOn();
   if (force ? (s.list_draws == 0 || s.kick_lists_used[cur] >= VideoState::kKickLists)
             : (!banjo::renut_gpu::KickSubmitOn() ||
                s.list_draws < (eager ? detail::kEagerKickDraws : detail::kKickSubmitDraws) ||
@@ -1273,7 +1284,11 @@ void Video::KickLocked(bool force) {
   // banjo-nx (2026-10-20, banjo_deko3d_eager_kicks): every list at its own kick, so the GPU works while the render
   // thread is still replaying the frame.
   if (((banjo::renut_gpu::LatencyTrimOn() && !detail::g_trim.sent[cur]) || eager || force) && s.pending_list) {
-    if (detail::UseRingCleaner())
+    if (direct) {
+      detail::RingCleaner::Instance().Wait(UINT64_MAX);  // ranges handed over before (the A/B's other half)
+      s.uploads[cur].Publish();
+      banjo::renut_gpu::CountKickSubmit(2);
+    } else if (detail::UseRingCleaner())
       detail::RingCleaner::Instance().Wait(s.pending_ticket);
     else
       s.uploads[cur].Publish();

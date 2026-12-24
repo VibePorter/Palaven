@@ -52,7 +52,7 @@ extern "C" void RexSwitchPerfHitch(uint64_t start, uint64_t end);
 #endif
 
 REX_EXTERN(__imp__sub_82AE45A8);
-REX_EXTERN(__imp__sub_82663168);
+void Me3TextureWait(PPCContext& __restrict ctx, uint8_t* base);  // me3_loading.cpp
 
 namespace {
 
@@ -274,9 +274,9 @@ REX_HOOK_RAW(sub_82AE45A8) {
 }
 
 REX_HOOK_RAW(sub_82663168) {
-  if (Limit() <= 0) return __imp__sub_82663168(ctx, base);
+  if (Limit() <= 0) return Me3TextureWait(ctx, base);
   const auto t = Clock::now();
-  __imp__sub_82663168(ctx, base);
+  Me3TextureWait(ctx, base);
   g_wait_us.fetch_add(uint64_t(Ms(Clock::now() - t) * 1000.0), std::memory_order_relaxed);
   g_waits.fetch_add(1, std::memory_order_relaxed);
 }

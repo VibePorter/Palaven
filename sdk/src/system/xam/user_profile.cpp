@@ -9,8 +9,14 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <chrono>
+#include <condition_variable>
+#include <map>
 #include <mutex>
 #include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -32,6 +38,14 @@ REXCVAR_DEFINE_BOOL(pokersmash_profile_settings_lock, true, "Kernel",
                     "setting. false: no lock, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// ME3 (2026-12-24): the game writes its profile settings from script in the middle of a fight, and on the Switch each
+// write is a file plus a commit of the save data, all on the game thread (B89 console run: 2 % of the thread's time in
+// the 28-32 fps windows of a fight, in lumps).
+REXCVAR_DEFINE_BOOL(profile_settings_async, false, "Kernel",
+                    "The game's profile settings are written to disk by a thread of their own, at most once a second, "
+                    "and not at all when nothing changed. false: written at once on the game's thread, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace rex {
 namespace system {
 namespace xam {
@@ -47,7 +61,116 @@ std::unique_lock<std::recursive_mutex> SettingsLock() {
     return std::unique_lock<std::recursive_mutex>();
   return std::unique_lock<std::recursive_mutex>(g_settings_mutex);
 }
+
+bool WriteSettingFile(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  auto file = rex::filesystem::OpenFile(path, "wb");
+  if (!file) {
+    REXSYS_WARN("[save] profile setting could not be written to {}", rex::path_to_utf8(path));
+    return false;
+  }
+  const bool written = fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+  return fclose(file) == 0 && written;
+}
+
+// profile_settings_async. The newest bytes of every setting written in this session stay here, so a read never meets a
+// file that is still to be written.
+class SettingsWriter {
+ public:
+  void Write(ContentManager* content, const std::filesystem::path& path, std::vector<uint8_t> bytes) {
+    std::lock_guard lock(mutex_);
+    content_ = content;
+    ++asked_;
+    Entry& entry = entries_[path];
+    if (entry.known && entry.bytes == bytes) return;  // on disk already, or about to be
+    entry.bytes = std::move(bytes);
+    entry.known = entry.dirty = true;
+    dirty_ = true;
+    if (!started_) {
+      started_ = true;
+      new std::thread([this] { Loop(); });  // never detached nor destroyed, as in me2_switch_save.cpp (libnx)
+    }
+    wake_.notify_one();
+  }
+
+  bool Read(const std::filesystem::path& path, std::vector<uint8_t>& bytes) {
+    std::lock_guard lock(mutex_);
+    const auto it = entries_.find(path);
+    if (it == entries_.end() || !it->second.known) return false;
+    bytes = it->second.bytes;
+    return true;
+  }
+
+  // Everything still waiting goes to disk now, on the calling thread; returns when nothing is being written.
+  void Flush() {
+    std::lock_guard io(io_mutex_);
+    std::vector<std::pair<std::filesystem::path, std::vector<uint8_t>>> work;
+    ContentManager* content;
+    uint64_t asked;
+    {
+      std::lock_guard lock(mutex_);
+      if (!dirty_) return;
+      for (auto& [path, entry] : entries_) {
+        if (entry.dirty) work.emplace_back(path, entry.bytes);
+        entry.dirty = false;
+      }
+      dirty_ = false;
+      content = content_;
+      asked = asked_;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    for (const auto& [path, bytes] : work) {
+      if (WriteSettingFile(path, bytes)) continue;
+      std::lock_guard lock(mutex_);
+      Entry& entry = entries_[path];
+      if (entry.bytes == bytes) entry.known = false;  // the next write of the same value tries again
+    }
+    content->NotifySavedGameWritten("profile setting");
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    REXSYS_INFO("[save] {} profile setting(s) written off the game thread in {:.1f} ms ({} writes asked for so far)",
+                work.size(), ms, asked);
+  }
+
+ private:
+  struct Entry {
+    std::vector<uint8_t> bytes;
+    bool known = false, dirty = false;
+  };
+
+  void Loop() {
+    for (;;) {
+      {
+        std::unique_lock lock(mutex_);
+        wake_.wait(lock, [this] { return dirty_; });
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(1));  // the game writes several in a row
+      Flush();
+    }
+  }
+
+  std::mutex io_mutex_;  // one writer at a time; taken before mutex_
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  std::map<std::filesystem::path, Entry> entries_;
+  ContentManager* content_ = nullptr;
+  uint64_t asked_ = 0;
+  bool dirty_ = false, started_ = false;
+};
+// Never destroyed: its thread waits in it until the process ends.
+SettingsWriter& Writer() {
+  static SettingsWriter* writer = new SettingsWriter;
+  return *writer;
+}
+bool WritesAsync() {
+  static const bool on = REXCVAR_GET(profile_settings_async);
+  return on;
+}
 }  // namespace
+
+void FlushProfileSettings() {
+  if (WritesAsync()) Writer().Flush();
+}
 
 uint32_t UserProfile::signin_state() const {
   static const uint32_t state = REXCVAR_GET(xam_signed_in_live) ? 2u : 1u;
@@ -171,6 +294,11 @@ void UserProfile::LoadSetting(UserProfile::Setting* setting) {
     auto content_dir = kernel_state_->content_manager()->ResolveGameUserContentPath();
     auto setting_id = fmt::format("{:08X}", setting->setting_id);
     auto file_path = content_dir / setting_id;
+    if (std::vector<uint8_t> newest; WritesAsync() && Writer().Read(file_path, newest)) {
+      setting->Deserialize(std::move(newest));
+      setting->loaded_title_id = kernel_state_->title_id();
+      return;
+    }
     auto file = rex::filesystem::OpenFile(file_path, "rb");
     if (file) {
       fseek(file, 0, SEEK_END);
@@ -194,6 +322,11 @@ void UserProfile::SaveSetting(UserProfile::Setting* setting) {
   if (setting->is_title_specific()) {
     auto serialized_setting = setting->Serialize();
     auto content_dir = kernel_state_->content_manager()->ResolveGameUserContentPath();
+    if (WritesAsync()) {
+      Writer().Write(kernel_state_->content_manager(), content_dir / fmt::format("{:08X}", setting->setting_id),
+                     std::move(serialized_setting));
+      return;
+    }
     std::error_code ec;
     std::filesystem::create_directories(content_dir, ec);
     auto setting_id = fmt::format("{:08X}", setting->setting_id);

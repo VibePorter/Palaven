@@ -44,6 +44,19 @@ namespace plume {
     using Deko3DShaderCacheStore = std::function<void(uint64_t sourceHash, const std::vector<uint8_t> &dksh)>;
     void SetDeko3DShaderCache(Deko3DShaderCacheLookup lookup, Deko3DShaderCacheStore store);
 
+    // ME3 (2026-12-24, me3_shader_trace): told of every shader compiled at run time, on the uam thread, after the thread
+    // that waited for it has been woken. Set before the device is created; null: no copy of the text is made.
+    struct Deko3DCompileTrace {
+        uint64_t key = 0;         // the variant's key in the DKSH cache (FNV-1a of source)
+        uint32_t stage = 0;       // DkStage
+        std::string name;         // "ps_<hash>" / "vs_<hash>", or empty
+        std::string source;       // the text that was compiled
+        double ms = 0;
+        bool drawWaited = false;  // a drawing thread stood still for it (not the pipeline prebuild)
+        bool ok = false;
+    };
+    void SetDeko3DCompileTrace(void (*callback)(const Deko3DCompileTrace &trace));
+
     // Counters for the renderer's reports.
     struct Deko3DStats {
         std::atomic<uint64_t> shaderCompiles{0}, shaderCompileNs{0}, shaderCacheHits{0}, shaderCompileFailures{0};
@@ -616,6 +629,8 @@ namespace plume {
             std::string *log;
             uint64_t key = 0;        // port 564: the variant's cache key (0: none; compileRecheck)
             bool drawWaits = true;   // port 591: the waiting thread draws (not Deko3DSetBackgroundThread's)
+            const std::string *name = nullptr;  // me3_shader_trace
+            uint64_t traceKey = 0;              // me3_shader_trace: the key, whatever compileRecheck says
             bool done = false;
             bool ok = false;
         };
@@ -770,9 +785,13 @@ namespace plume {
         void collectRetired();
         void noteSubmission(); // after a submission: a fence for its serial
         const DkShader *loadVariant(const Deko3DShader *shader, const RenderSpecConstant *specConstants, uint32_t specConstantsCount);
+        // ME3 (2026-12-24, me3_shader_prep_direct): the variant of this key (loadVariant's: the FNV-1a of its GLSL) into
+        // the code memory straight from the DKSH cache, without a shader object. false: not in the cache, or its code is
+        // not usable; nothing is kept then, and loadVariant treats it as before. 'dksh' is only a buffer to reuse.
+        bool preloadVariant(uint64_t key, std::vector<uint8_t> &dksh);
         // Port 564: key, the variant's cache key (compileRecheck: the uam thread looks in the cache first and stores).
         bool compile(DkStage stage, const std::string &source, std::vector<uint8_t> &dksh, std::string &log,
-                     uint64_t key = 0);
+                     uint64_t key = 0, const std::string *name = nullptr, uint64_t traceKey = 0);
         bool loadCode(const std::vector<uint8_t> &dksh, DkShader &shader, const char *what);
         void compileWorker();
         void applyCompilePriority();

@@ -29,6 +29,7 @@ struct ShaderRecompiler : StringBuffer
 {
     uint32_t indentation = 0;
     bool isPixelShader = false;
+    bool usesRegGradients = false;  // port 916: see SetTextureGradientsHorz
     const uint8_t* mgrShaderData = nullptr;  // source used to match undeclared duplicate vertex fetches
     const uint8_t* constantTableData = nullptr;
     std::unordered_map<uint32_t, VertexElement> vertexElements;

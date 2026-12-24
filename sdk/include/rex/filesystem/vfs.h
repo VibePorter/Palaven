@@ -74,6 +74,7 @@ class VirtualFileSystem {
   std::string fallback_from_, fallback_to_;
   std::atomic<bool> fallback_set_{false};
   std::unordered_map<std::string, std::string> symlinks_;
+  std::atomic<uint64_t> tree_version_;  // changes with every device or link (ResolvePath's remembered folder)
 
   bool ResolveSymbolicLink(const std::string_view path, std::string& result);
 };

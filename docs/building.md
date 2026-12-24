@@ -67,8 +67,8 @@ with the ME3 inputs `app\overrides.toml` and `app\perf_overrides.toml`, then run
 
 - **Stamp trap:** the codegen stamp fingerprints the inputs and the SDK version, not the generator binary. After a
   change in `sdk/src/codegen`, delete `app\generated\default\codegen.stamp` and run codegen again.
-- **New hooks:** after hooking a function the optimised code calls directly, run `python tools/direct_calls.py --redo`
-  (or codegen again), or the hook is silently bypassed. This also applies after updating the source: new hooks in
+- **New hooks:** after hooking a function the optimised code calls directly, run `python tools/me3/after_hook.py`
+  (or codegen again), or the hook is silently bypassed and the number-mode proofs go stale. This also applies after updating the source: new hooks in
   `app/me3_src/` need it.
 
 ## 4. The PC build (Vulkan through plume)
@@ -131,6 +131,10 @@ python tools/deko3d_cache_index.py out/deko3d_cache_all/deko3d_shaders.bin
 ```
 
 and copy its `deko3d_shaders.bin` + `.idx` over the ones in the SD folder. Rebuild it after any shader reconversion.
+
+With `me3_shader_trace = "shader_trace"` the console records every variant it still had to compile. Add them to the cache with
+`python tools/deko3d_variant_cache.py --texts <shader_trace> --merge <old deko3d_shaders.bin> --out <new deko3d_shaders.bin>`,
+then make the index again.
 
 Two more optional files next to the NRO reduce stalls: `deko3d_shaders.pack`, the same cache as one small file that is
 kept in RAM (`python tools/deko3d_cache_pack.py out/deko3d_cache_all/deko3d_shaders.bin`), and `pipeline_seed.bin`, a list

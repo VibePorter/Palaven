@@ -22,10 +22,14 @@
 // copies to the guest only on success, so a decline has written nothing. The copy marks the store cards (Renut's
 // vertex / index / texture copies are proven by them) as the original's guest stores would.
 //
+// me3_lzx_fast (2026-12-24): our own decoder (me3_lzx_fast.h) in front of lzxd, 1.7-1.9 times its speed on the PC on real
+// blocks (work/me3_perf_map/lzx_fast_1224.md). What it refuses goes to lzxd, then to the original, as before.
+//
 // Self-check (me3_native_lzx_checks): the first N LZX blocks and every 1024th after decode natively into the buffer,
 // then the original runs on the guest; r3 and every byte are compared. A difference logs "[lzx] DIFFERENCE" and turns
-// the native off for the rest of the run. The checked blocks also time both decoders on the same input ("[lzx]" line:
-// "checked ... native X ms vs original Y ms"), so one run gives the speed-up without an A/B.
+// the native off for the rest of the run (with me3_lzx_fast on: only the fast decoder, lzxd goes on). The checked blocks
+// also time the decoders on the same input ("[lzx]" line: "same blocks: fast X ms, lzxd Y ms, original Z ms"), so one run
+// gives the speed-up without an A/B.
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
@@ -46,6 +50,7 @@
 #include <lzx.h>
 
 #include "cpu/sa2_hot_common.h"
+#include "me3_lzx_fast.h"
 
 REXCVAR_DEFINE_BOOL(me3_native_lzx, false, "ME3",
                     "Native LZX (libmspack lzxd) for UE3's appDecompressMemory sub_824BC828 (package and texture "
@@ -64,6 +69,9 @@ REXCVAR_DEFINE_INT32(me3_native_lzx_ab_s, 0, "ME3",
 REXCVAR_DEFINE_BOOL(me3_native_lzx_odd_pad, false, "ME3",
                     "me3_native_lzx: expect a pad byte after odd-length uncompressed LZX blocks (CAB LZX). XMem "
                     "streams have none; only for a DIFFERENCE that points at it")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_lzx_fast, false, "ME3",
+                    "me3_native_lzx: our own LZX decoder instead of libmspack's (which stays as the fallback)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REX_EXTERN(__imp__sub_824BC828);
@@ -127,6 +135,8 @@ struct Buffers {
   size_t stream_cap = 0;
   uint8_t* out = nullptr;  // the decoded block (copied to the guest on success)
   size_t out_cap = 0;
+  uint8_t* tables = nullptr;  // me3::lzx::Decoder
+  size_t tables_cap = 0;
 };
 Buffers& ThreadBuffers() {
   static thread_local Buffers b;
@@ -142,7 +152,7 @@ bool Reserve(uint8_t*& p, size_t& cap, size_t n) {
 
 // XMemCompress frames -> one LZX stream in b.stream; returns its length and the frames' uncompressed total.
 bool StripFrames(const uint8_t* src, uint32_t len, Buffers& b, size_t& stream_len, uint64_t& total) {
-  if (!Reserve(b.stream, b.stream_cap, len)) return false;
+  if (!Reserve(b.stream, b.stream_cap, size_t(len) + me3::lzx::kInputSlack)) return false;
   stream_len = 0;
   total = 0;
   uint32_t i = 0;
@@ -167,7 +177,7 @@ bool StripFrames(const uint8_t* src, uint32_t len, Buffers& b, size_t& stream_le
   return stream_len != 0;
 }
 
-bool Decode(const uint8_t* stream, size_t stream_len, uint8_t* out, size_t out_len) {
+bool DecodeLzxd(const uint8_t* stream, size_t stream_len, uint8_t* out, size_t out_len) {
   static const bool odd_pad = REXCVAR_GET(me3_native_lzx_odd_pad);
   ::mspack_system sys{};
   sys.read = &FileRead;
@@ -192,8 +202,16 @@ bool Decode(const uint8_t* stream, size_t stream_len, uint8_t* out, size_t out_l
   return rc == MSPACK_ERR_OK && dst.off == out_len;
 }
 
-// Decodes the block of ctx into the thread buffer (nothing written to the guest). nullptr: declined.
-const uint8_t* DecodeBlock(const PPCContext& ctx, uint8_t* base) {
+std::atomic<bool> g_fast_off{false};         // a DIFFERENCE of the fast decoder: lzxd for the rest of the run
+std::atomic<uint64_t> g_fast_refused{0};     // blocks it left to lzxd
+
+bool FastOn() {
+  static const bool on = REXCVAR_GET(me3_lzx_fast) && !REXCVAR_GET(me3_native_lzx_odd_pad);
+  return on && !g_fast_off.load(std::memory_order_relaxed);
+}
+
+// Decodes the block of ctx into the thread buffer (nothing written to the guest). nullptr: declined. 'by_fast': which one.
+const uint8_t* DecodeBlock(const PPCContext& ctx, uint8_t* base, bool fast, bool* by_fast = nullptr) {
   if ((ctx.r3.u32 & 15) != 4) return nullptr;
   const uint32_t dst = ctx.r4.u32, dst_len = ctx.r5.u32, src = ctx.r6.u32, src_len = ctx.r7.u32;
   if (!src || !dst || !dst_len || dst_len > kMaxBlock || src_len < 4 + 2 || dst_len == src_len) return nullptr;
@@ -204,9 +222,15 @@ const uint8_t* DecodeBlock(const PPCContext& ctx, uint8_t* base) {
   size_t stream_len = 0;
   uint64_t total = 0;
   if (!StripFrames(Raw(base, src), len, b, stream_len, total) || total != dst_len) return nullptr;
-  if (!Reserve(b.out, b.out_cap, dst_len)) return nullptr;
-  if (!Decode(b.stream, stream_len, b.out, dst_len)) return nullptr;
-  return b.out;
+  if (!Reserve(b.out, b.out_cap, size_t(dst_len) + me3::lzx::kOutputSlack)) return nullptr;
+  if (fast && Reserve(b.tables, b.tables_cap, sizeof(me3::lzx::Decoder))) {
+    if (me3::lzx::Decode(*reinterpret_cast<me3::lzx::Decoder*>(b.tables), b.stream, stream_len, b.out, dst_len)) {
+      if (by_fast) *by_fast = true;
+      return b.out;
+    }
+    g_fast_refused.fetch_add(1, std::memory_order_relaxed);
+  }
+  return DecodeLzxd(b.stream, stream_len, b.out, dst_len) ? b.out : nullptr;
 }
 
 void Store(uint8_t* base, uint32_t dst, const uint8_t* data, uint32_t len) {
@@ -226,6 +250,7 @@ struct Stats {
   std::atomic<uint64_t> us[kPaths]{};
   std::atomic<uint64_t> max_us[kPaths]{};
   std::atomic<uint64_t> check_native_us{0}, check_original_us{0};  // the checked blocks, each decoder
+  std::atomic<uint64_t> check_lzxd_us{0};                           // the same blocks by lzxd, when the native is the fast one
   std::atomic<uint64_t> failed{0};                                  // blocks the game saw fail (r3 = 0)
 };
 Stats g_stats;
@@ -262,18 +287,29 @@ void Report(uint64_t now_us) {
     if (p == kChecked) {
       const uint64_t cn = g_stats.check_native_us.exchange(0, std::memory_order_relaxed);
       const uint64_t co = g_stats.check_original_us.exchange(0, std::memory_order_relaxed);
-      paths += fmt::format(" [same blocks: native {:.1f} ms vs original {:.1f} ms, x{:.1f}]", double(cn) / 1000.0,
-                           double(co) / 1000.0, cn ? double(co) / double(cn) : 0.0);
+      const uint64_t cl = g_stats.check_lzxd_us.exchange(0, std::memory_order_relaxed);
+      if (cl) {
+        paths += fmt::format(" [same blocks: fast {:.1f} ms, lzxd {:.1f} ms (x{:.2f}), original {:.1f} ms (x{:.1f})]",
+                             double(cn) / 1000.0, double(cl) / 1000.0, cn ? double(cl) / double(cn) : 0.0,
+                             double(co) / 1000.0, cn ? double(co) / double(cn) : 0.0);
+      } else {
+        paths += fmt::format(" [same blocks: native {:.1f} ms vs original {:.1f} ms, x{:.1f}]", double(cn) / 1000.0,
+                             double(co) / 1000.0, cn ? double(co) / double(cn) : 0.0);
+      }
     }
   }
   if (paths.empty()) return;
   REXLOG_INFO("[lzx] {} s: LZX blocks of appDecompressMemory by path{}; {} failed; session {} blocks {:.1f} s "
-              "(me3_native_lzx {}{}, ab_s {})",
+              "(me3_native_lzx {}{}, ab_s {}, {}, refused by the fast one {})",
               now_s - last, paths, g_stats.failed.exchange(0, std::memory_order_relaxed),
               g_total_blocks.load(std::memory_order_relaxed),
               double(g_total_us.load(std::memory_order_relaxed)) / 1e6, REXCVAR_GET(me3_native_lzx),
               g_off.load(std::memory_order_relaxed) ? " but OFF after a DIFFERENCE" : "",
-              REXCVAR_GET(me3_native_lzx_ab_s));
+              REXCVAR_GET(me3_native_lzx_ab_s),
+              FastOn()                                               ? "fast decoder"
+              : g_fast_off.load(std::memory_order_relaxed) ? "lzxd, the fast decoder OFF after a DIFFERENCE"
+                                                                     : "lzxd",
+              g_fast_refused.load(std::memory_order_relaxed));
 }
 
 bool NativeTurn() {
@@ -283,11 +319,32 @@ bool NativeTurn() {
 }
 
 // Runs both decoders on one block: native into the thread buffer, then the original on the guest; compares.
-void Check(PPCContext& ctx, uint8_t* base, uint64_t& native_us, uint64_t& original_us) {
+// With the fast decoder on, lzxd is timed on the block too, before or after it by turns (the first one waits for the data).
+void Check(PPCContext& ctx, uint8_t* base, uint32_t turn, uint64_t& native_us, uint64_t& original_us) {
   const uint32_t flags = ctx.r3.u32, dst = ctx.r4.u32, dst_len = ctx.r5.u32, src = ctx.r6.u32, src_len = ctx.r7.u32;
-  const uint64_t t0 = NowUs();
-  const uint8_t* mine = DecodeBlock(ctx, base);
-  const uint64_t t1 = NowUs();
+  const bool fast = FastOn();
+  bool by_fast = false;
+  uint64_t lzxd_us = 0;
+  const auto time_lzxd = [&] {
+    const uint64_t t = NowUs();
+    DecodeBlock(ctx, base, false);
+    lzxd_us = NowUs() - t;
+  };
+  if (fast && (turn & 1)) time_lzxd();
+  uint64_t t0 = NowUs();
+  const uint8_t* mine = DecodeBlock(ctx, base, fast, &by_fast);
+  uint64_t t1 = NowUs();
+  if (fast && !(turn & 1)) {
+    // The result to compare must be the fast one's, and lzxd writes to the same buffer: keep it aside.
+    static thread_local std::string keep;
+    if (mine) keep.assign(reinterpret_cast<const char*>(mine), dst_len);
+    time_lzxd();
+    if (mine) mine = reinterpret_cast<const uint8_t*>(keep.data());
+    const uint64_t gap = NowUs() - t1;
+    t0 += gap;
+    t1 += gap;
+  }
+  if (by_fast) g_stats.check_lzxd_us.fetch_add(lzxd_us, std::memory_order_relaxed);
   __imp__sub_824BC828(ctx, base);
   const uint64_t t2 = NowUs();
   native_us = t1 - t0;
@@ -306,10 +363,10 @@ void Check(PPCContext& ctx, uint8_t* base, uint64_t& native_us, uint64_t& origin
     }
   }
   if (!what) return;
-  g_off.store(true, std::memory_order_relaxed);
+  (by_fast ? g_fast_off : g_off).store(true, std::memory_order_relaxed);
   REXLOG_ERROR("[lzx] DIFFERENCE: {} (flags {:#x}, dst {:08X} size {}, src {:08X} size {}, first differing byte {}); "
-               "me3_native_lzx is off for the rest of the run",
-               what, flags, dst, dst_len, src, src_len, at);
+               "{} is off for the rest of the run",
+               what, flags, dst, dst_len, src, src_len, at, by_fast ? "me3_lzx_fast" : "me3_native_lzx");
 }
 
 void Decompress(PPCContext& ctx, uint8_t* base) {  // the hook's body: sub_824BC828
@@ -321,8 +378,8 @@ void Decompress(PPCContext& ctx, uint8_t* base) {  // the hook's body: sub_824BC
   static const uint32_t checks = uint32_t(REXCVAR_GET(me3_native_lzx_checks));
   static std::atomic<bool> announced{false};
   if (!announced.exchange(true, std::memory_order_relaxed))
-    REXLOG_INFO("[lzx] native LZX active (me3_native_lzx; {} checked blocks, then every 1024th; ab_s {})", checks,
-                REXCVAR_GET(me3_native_lzx_ab_s));
+    REXLOG_INFO("[lzx] native LZX active (me3_native_lzx; {}; {} checked blocks, then every 1024th; ab_s {})",
+                FastOn() ? "me3_lzx_fast" : "lzxd", checks, REXCVAR_GET(me3_native_lzx_ab_s));
   const uint32_t out_len = ctx.r5.u32, dst = ctx.r4.u32;
   const uint64_t t0 = NowUs();
   Path path = kOriginal;
@@ -332,11 +389,11 @@ void Decompress(PPCContext& ctx, uint8_t* base) {  // the hook's body: sub_824BC
     const uint32_t c = g_calls.fetch_add(1, std::memory_order_relaxed);
     if (checks && (c < checks || (c & 1023) == 0)) [[unlikely]] {
       uint64_t nu = 0, ou = 0;
-      Check(ctx, base, nu, ou);
+      Check(ctx, base, c < checks ? c : c >> 10, nu, ou);
       g_stats.check_native_us.fetch_add(nu, std::memory_order_relaxed);
       g_stats.check_original_us.fetch_add(ou, std::memory_order_relaxed);
       path = kChecked;
-    } else if (const uint8_t* mine = DecodeBlock(ctx, base)) {
+    } else if (const uint8_t* mine = DecodeBlock(ctx, base, FastOn())) {
       Store(base, dst, mine, out_len);
       ctx.r3.u64 = 1;
       path = kNative;

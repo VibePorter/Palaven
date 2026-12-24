@@ -10,6 +10,9 @@
 //                 render thread makes the list as before.
 //   HelperFinish  the scene is drawn: waits until the helper is idle. Between there and the next kick it touches nothing.
 //
+// me3_static_helper_rest_ms (2026-12-24, A/B 281): no jobs while UE3's render thread has time to spare (me3_static_rest.h): it makes the lists itself, as
+// with the helper off, and the game thread keeps the core the helper would take from it.
+//
 // me3_static_helper_check: the render thread makes every list, and its draws are compared with the helper's.
 #include "../generated/default/sa2_pch.h"
 
@@ -36,10 +39,20 @@
 #include "me3_static_helper.h"
 #include "me3_static_helper_job.h"
 #include "me3_static_material.h"
+#include "me3_static_rest.h"
+
+#if REX_PLATFORM_SWITCH
+#include <switch.h>
+#elif defined(_WIN32)
+#include <intrin.h>
+#include <windows.h>
+#else
+#include <ctime>
+#endif
 
 extern std::atomic<uint64_t> g_sa2_game_frames;
 namespace banjo::renut_gpu {
-bool Me3AbTargetOn(int target);  // 247
+bool Me3AbTargetOn(int target);  // 247, 281
 }
 
 REXCVAR_DEFINE_BOOL(me3_static_helper, false, "ME3/Renderer",
@@ -52,6 +65,10 @@ REXCVAR_DEFINE_BOOL(me3_static_helper_check, false, "ME3/Diagnostics",
 REXCVAR_DEFINE_STRING(me3_static_helper_cores, "E:2", "ME3/Renderer",
                       "Switch, me3_static_helper: the helper's cores, \"MASK[:PREFERRED]\" in hex; not core 0, where UE3's render thread is. Empty = any")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(me3_static_helper_rest_ms, 0.0, "ME3/Renderer",
+                      "me3_static_helper: UE3's render thread makes the lists itself while it has more than this many ms a frame to spare on top of "
+                      "what they cost, so that the helper does not take a core the game thread needs (fights). 0 = the helper always works. A/B 281. "
+                      "Diagnostic: -N = change over every N frames");
 REXCVAR_DECLARE(bool, me3_static_ahead_check);
 
 REX_EXTERN(__imp__sub_82A0C0D8);
@@ -90,6 +107,8 @@ struct Stats {
   // the check
   uint64_t same = 0, same_draws = 0, other = 0, other_draws = 0, length = 0, pieces = 0, with_left = 0;
   std::map<uint32_t, uint64_t> places;
+  uint64_t rested = 0;
+  double idle_ms = 0.0;
   Clock::time_point since{};
 };
 Stats g_s;
@@ -241,6 +260,8 @@ std::vector<const Known*> g_job_known;
 size_t g_count = 0;
 std::vector<Known> g_last, g_now;
 uint32_t g_view = 0;  // the view of the last kick, 0 once its scene is drawn
+uint64_t g_helper_ns = 0;  // the helper's work since the last kick
+uint64_t g_changes = 0;    // between resting and working, since the start
 std::vector<uint32_t>* g_record = nullptr;  // the list the render thread makes itself: the links it opens
 
 struct Compare {
@@ -255,6 +276,60 @@ bool Checking() {
 bool On() {
   static const bool on = (REXCVAR_GET(me3_static_helper) || Checking()) && !REXCVAR_GET(me3_static_ahead_check);
   return on;
+}
+
+// What share of the time since the last call the calling thread was not running, in ms; -1 the first time.
+double IdleMs() {
+  static Clock::time_point last;
+  static double last_busy = 0.0;
+  const auto now = Clock::now();
+#if REX_PLATFORM_SWITCH
+  u64 ticks = 0;
+  if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, CUR_THREAD_HANDLE, UINT64_MAX))) return -1.0;
+  const double busy = double(armTicksToNs(ticks)) / 1e6;
+#elif defined(_WIN32)
+  // Thread times come in steps of 15.6 ms on Windows; a thread's cycles count at the rate of the time stamp counter.
+  static uint64_t last_stamp = 0;
+  static double sum = 0.0;
+  static uint64_t last_cycles = 0;
+  ULONG64 cycles = 0;
+  if (!QueryThreadCycleTime(GetCurrentThread(), &cycles)) return -1.0;
+  const uint64_t stamp = __rdtsc();
+  if (last_stamp && stamp > last_stamp) sum += double(cycles - last_cycles) / double(stamp - last_stamp) * double(Ns(now - last)) / 1e6;
+  last_stamp = stamp;
+  last_cycles = cycles;
+  const double busy = sum;
+#else
+  timespec t{};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+  const double busy = double(t.tv_sec) * 1e3 + double(t.tv_nsec) / 1e6;
+#endif
+  const double idle = last == Clock::time_point{} ? -1.0 : double(Ns(now - last)) / 1e6 - (busy - last_busy);
+  last = now;
+  last_busy = busy;
+  return idle;
+}
+
+// me3_static_helper_rest_ms: no jobs this frame. Asked at every kick, decided once a frame.
+bool Rests(uint64_t helper_ns) {
+  static RestGate gate;
+  static uint64_t last_frame = 0, helper_since = 0;
+  static double frames_seen = 0.0;
+  static bool rest = false;
+  helper_since += helper_ns;
+  const double spare = REXCVAR_GET(me3_static_helper_rest_ms);
+  const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
+  if (frame != last_frame) {
+    const double frames = double(frame - last_frame), idle = IdleMs();
+    last_frame = frame;
+    frames_seen += 1.0;
+    if (idle >= 0.0) rest = gate.Frame(idle / frames, double(std::exchange(helper_since, 0)) / 1e6 / frames, spare);
+    g_s.idle_ms += std::max(idle, 0.0);
+  }
+  if (spare < 0.0) return uint64_t(frames_seen / -spare) & 1;
+  const bool rests = spare > 0.0 && rest && banjo::renut_gpu::Me3AbTargetOn(281);
+  g_changes = gate.changes();
+  return rests;
 }
 
 std::string Places(const std::map<uint32_t, uint64_t>& places) {
@@ -286,6 +361,8 @@ void Report() {
   REXLOG_INFO("[static-helper] not the helper's: not foreseen {}, taken back {}, not queued {}, light gone {}, outside the scene {}, depth offset {}, reversed "
               "depth {}, mask in use {}, mask texture {}, small-light cut {}, device{}", s.not_foreseen, s.taken_back, s.not_queued, s.light_gone,
               s.not_in_scene, s.late[0], s.late[1], s.late[2], s.late[3], s.cut, Places(s.guards));
+  REXLOG_INFO("[static-helper] rested in {} of {} frames; UE3's render thread idle {:.1f} ms a frame; {} changes since the start", s.rested, s.frames,
+              s.idle_ms / f, g_changes);
   if (Checking())
     REXLOG_INFO("[static-helper] check: {} lists the same ({} draws); {} lists with {} other draws; other length {}; not compared: sent in pieces {}, with "
                 "links left to the game {}; places{}", s.same, s.same_draws, s.other, s.other_draws, s.length, s.pieces, s.with_left, Places(s.places));
@@ -405,6 +482,7 @@ void Finish(uint8_t* base) {
   const auto start = Clock::now();
   for (size_t i = 0; i < g_count; ++i) g_jobs[i]->dropped.store(true, std::memory_order_relaxed);  // 'wanted' ones are filled all the same
   T().WaitIdle();
+  g_helper_ns += T().read_ns + T().fill_ns;
   g_s.helper_read_ns += std::exchange(T().read_ns, 0);
   g_s.helper_fill_ns += std::exchange(T().fill_ns, 0);
   const uint32_t device = L32(base, kDevicePtr), fence = device ? L32(base, device + kFenceTag) : 0;
@@ -436,8 +514,10 @@ void HelperKick(PPCContext& ctx, uint8_t* base, uint32_t view, uint32_t scene) {
   if (last_scene != scene) g_last.clear();  // the lists of a scene that is gone
   last_scene = scene;
   g_view = view;
+  const bool rests = Rests(std::exchange(g_helper_ns, 0));
+  g_s.rested += rests;
   const uint32_t device = L32(base, kDevicePtr);
-  if (g_last.empty() || !device || !L32(base, device + kFenceTag) || L32(base, kInstances) > 1 || !renut::gpu::DrawBatchesPossible() ||
+  if (rests || g_last.empty() || !device || !L32(base, device + kFenceTag) || L32(base, kInstances) > 1 || !renut::gpu::DrawBatchesPossible() ||
       !banjo::renut_gpu::Me3AbTargetOn(247) || !T().Started())
     return;
   Snapshot& s = g_snapshot;

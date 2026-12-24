@@ -27,6 +27,10 @@ $tests = @(
     @{ name = 'fcti_copy_test'; flags = @('-O2', '-std=c++23', '-ffp-contract=off'); runs = @(, @()) },
     @{ name = 'float_loads_test'; flags = @('-O2', '-std=c++23', '-march=x86-64-v2'); runs = @(, @()) },
     @{ name = 'me3_constants_test'; flags = @('-O2', '-std=c++23', '-march=x86-64-v2'); runs = @(, @()) },
+    @{ name = 'rumble_sender_test'; flags = @('-O2', '-std=c++20'); runs = @(, @()) },  # ME3 (2026-12-24): input_rumble_async
+    @{ name = 'card_blocks_test'; flags = @('-O2', '-std=c++20', '-Iapp/src'); runs = @(@(), @('control')) },  # ME3 (2026-12-24): me3_card_blocks
+    @{ name = 'long_frames_test'; flags = @('-O2', '-std=c++20'); runs = @(, @()) },  # ME3 (2026-12-24): switch_profile_long_frame_ms
+    @{ name = 'me3_lzx_fast_test'; flags = @('-O2', '-std=c++20', '-Iapp/me3_src'); runs = @(@(), @('control')) },  # ME3 (2026-12-24): me3_lzx_fast
     @{ name = 'memcalls_test'; flags = @('-O2', '-std=c++20'); runs = @(, @()) }  # ME3 (2026-12-14): inline_memcalls.py's helpers
 )
 $failed = 0

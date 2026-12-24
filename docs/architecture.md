@@ -66,6 +66,10 @@ console would stall the game.
 | `me3_object_table.cpp` | native per-object preparation |
 | `me3_particles.cpp`, `me3_particles_parallel.cpp`, `me3_particle_verts.cpp` | particles: live ones only, two cores, native sprite vertices |
 | `me3_texture_update.cpp` | the texture streaming update without its wait |
+| `me3_pose_native.cpp`, `me3_pose_buffers.cpp` | animations decoded by native code; animation jobs that keep their memory |
+| `me3_actor_updates.cpp`, `me3_actor_ticks.cpp` | the loops over actors with fewer cache misses and calls |
+| `me3_gc_mark.cpp`, `me3_gc_delete.cpp`, `me3_gc_delay.cpp`, `me3_level_unload.cpp` | garbage collection (marking, deleting, merging requests) and the removal of streamed levels |
+| `me3_loading.cpp` | indexes for the name searches at the start, the texture wait of a load |
 | `me3_anim_rate.cpp`, `me3_script.cpp` | animation at half rate for unseen characters; a native interpreter for UnrealScript |
 | `me3_sound.cpp` | hot loops of the Wwise sound engine in native code |
 | `me3_light_lists.cpp` | per object, walks only the lights that can affect it |
@@ -76,7 +80,7 @@ console would stall the game.
 | `me3_language.cpp`, `me3_postprocess.cpp`, `me3_gyro_menu.cpp`, `me3_ini_override.cpp` | language choice, post-effect and gyro option rows, the game's ini settings |
 | `me3_offline_menu.cpp`, `me3_network_offline.cpp`, `me3_network_indicator.cpp`, `me3_connection_timeout.cpp`, `me3_stubs.cpp` | offline play: online menus hidden, network waits shortened |
 | `me3_gaw_monitor.cpp`, `me3_reaper_save_observer.cpp` | Galaxy at War terminal and the main menu's Reaper map, offline |
-| `me3_lzx.cpp` | XMem LZX decompression of the game's packages |
+| `me3_lzx.cpp`, `me3_lzx_fast.h` | XMem LZX decompression of the game's packages, with our own decoder |
 | `app/me2_src/` | code shared with ME2: start-up, `BuiltInConfig()` (both games' defaults), culling, natives, menus |
 
 ## 5. Less work for the game's own threads

@@ -11,6 +11,7 @@
 #include <rex/filesystem/devices/pack_device.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -22,8 +23,19 @@
 #include <rex/logging.h>
 
 #include "readahead.h"
+#include <rex/cvar.h>
 #include <rex/math.h>
 #include <rex/string.h>
+
+REXCVAR_DEFINE_INT32(filesystem_pack_window_kb, 64, "Filesystem",
+                     "Asset pack: each open file's read window in KB (64-1024). 64: as asset_pack.c, reads of up to "
+                     "32 KB come from it. Larger: reads under 128 KB come from it, and the part of any read it already "
+                     "holds is not read from the card again. The same bytes for the game")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(filesystem_name_index, false, "Filesystem",
+                    "Asset pack: file names are found through a sorted index and each thread remembers its last "
+                    "folder, so an open takes no global lock and does not compare thousands of names")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::filesystem {
 
@@ -260,6 +272,35 @@ std::unique_ptr<PackStorage> PackStorage::Open(const std::filesystem::path& path
 // ---------------------------------------------------------------------------------------------------------------
 // Entry and file
 
+namespace {
+constexpr size_t kWideDirect = 128 * 1024;  // with a window above 64 KB: reads from this size on go straight to the card
+
+size_t PackWindow() {
+  static const size_t bytes = size_t(std::clamp(REXCVAR_GET(filesystem_pack_window_kb), 64, 1024)) << 10;
+  return bytes;
+}
+
+std::atomic<uint64_t> g_pack_reads{0}, g_pack_bytes{0}, g_pack_from_window{0}, g_pack_card_calls{0},
+    g_pack_card_bytes{0}, g_pack_card_us{0};
+
+bool CardRead(PackStorage* storage, uint64_t offset, void* buffer, size_t size) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = storage->ReadAt(offset, buffer, size);
+  g_pack_card_us.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - t0).count()),
+                           std::memory_order_relaxed);
+  g_pack_card_calls.fetch_add(1, std::memory_order_relaxed);
+  g_pack_card_bytes.fetch_add(size, std::memory_order_relaxed);
+  return ok;
+}
+}  // namespace
+
+PackReadStats TakePackReadStats() {
+  const auto take = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
+  return {take(g_pack_reads), take(g_pack_bytes), take(g_pack_from_window), take(g_pack_card_calls),
+          take(g_pack_card_bytes), take(g_pack_card_us)};
+}
+
 PackEntry::PackEntry(Device* device, Entry* parent, const std::string_view path) : Entry(device, parent, path) {}
 PackEntry::~PackEntry() = default;
 
@@ -277,9 +318,14 @@ X_STATUS PackEntry::Open(uint32_t desired_access, File** out_file) {
 uint32_t RangeCacheFileId(const std::string& path);
 
 PackFile::PackFile(uint32_t file_access, PackEntry* entry) : File(file_access, entry), pack_entry_(entry) {
-  if (!(entry->attributes() & kFileAttributeDirectory)) {
-    cache_id_ = RangeCacheFileId(entry->pack()->cache_prefix() + entry->path());
+}
+uint32_t PackFile::CacheId() {
+  uint32_t id = cache_id_.load(std::memory_order_relaxed);
+  if (!id && !(pack_entry_->attributes() & kFileAttributeDirectory)) {
+    id = RangeCacheFileId(pack_entry_->pack()->cache_prefix() + pack_entry_->path());
+    cache_id_.store(id, std::memory_order_relaxed);
   }
+  return id;
 }
 PackFile::~PackFile() = default;
 
@@ -293,7 +339,9 @@ void RangeCacheStore(uint32_t id, uint64_t offset, uint32_t request, const uint8
 // me2-nx-deko (2026-11-03): the asynchronous read-ahead (readahead.cpp, sa2_io_readahead), as for game-folder files
 // (HostPathFile::ReadSync): what it already has is copied, the rest is read the usual way, and every read is noted.
 X_STATUS PackFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset, size_t* out_bytes_read) {
-  if (buffer.empty() || !readahead::Enabled() || (pack_entry_->attributes() & kFileAttributeDirectory) ||
+  // With a window above 64 KB the read-ahead sits under the window (Fetch): on top of it, it fetched what the window
+  // already held (ME3, 2026-12-24).
+  if (buffer.empty() || PackWindow() > kCacheSize || !readahead::Enabled() || (pack_entry_->attributes() & kFileAttributeDirectory) ||
       byte_offset >= pack_entry_->size()) {
     return ReadSyncPack(buffer, byte_offset, out_bytes_read);
   }
@@ -301,7 +349,7 @@ X_STATUS PackFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset, size_
   source.storage = pack_entry_->pack()->shared_storage();
   source.base = pack_entry_->data_offset();
   source.size = pack_entry_->size();
-  const size_t head = readahead::Take(cache_id_, byte_offset, buffer.data(), buffer.size());
+  const size_t head = readahead::Take(CacheId(), byte_offset, buffer.data(), buffer.size());
   size_t rest = 0;
   X_STATUS state = X_STATUS_SUCCESS;
   if (head < buffer.size() && byte_offset + head < pack_entry_->size()) {
@@ -318,8 +366,34 @@ X_STATUS PackFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset, size_
     readahead::ReportVerify(source.storage->ReadAt(source.base + byte_offset, check.data(), head) &&
                             std::memcmp(check.data(), buffer.data(), head) == 0);
   }
-  readahead::Note(cache_id_, byte_offset, *out_bytes_read, source);
+  readahead::Note(CacheId(), byte_offset, *out_bytes_read, source);
   return state;
+}
+
+// `least`..`most` bytes at `offset`: what the read-ahead has or is just reading, the rest from the card (all of `most`
+// then, unless the read-ahead gave `least` already). The read-ahead may give up to `room`. Returns how many, 0 = the
+// card failed.
+size_t PackFile::Fetch(uint64_t offset, uint8_t* out, size_t least, size_t most, size_t room) {
+  PackStorage* storage = pack_entry_->pack()->storage();
+  const uint64_t base = pack_entry_->data_offset();
+  if (PackWindow() <= kCacheSize || !readahead::Enabled()) {
+    return CardRead(storage, base + offset, out, most) ? most : 0;
+  }
+  size_t n = readahead::Take(CacheId(), offset, out, room);
+  if (n && readahead::VerifyEnabled()) {
+    std::vector<uint8_t> check(n);
+    readahead::ReportVerify(storage->ReadAt(base + offset, check.data(), n) && !std::memcmp(check.data(), out, n));
+  }
+  if (n < least) {
+    if (!CardRead(storage, base + offset + n, out + n, most - n)) return 0;
+    n = most;
+  }
+  readahead::Source source;
+  source.storage = pack_entry_->pack()->shared_storage();
+  source.base = base;
+  source.size = pack_entry_->size();
+  readahead::Note(CacheId(), offset, n, source);
+  return n;
 }
 
 X_STATUS PackFile::ReadSyncPack(std::span<uint8_t> buffer, size_t byte_offset, size_t* out_bytes_read) {
@@ -332,37 +406,64 @@ X_STATUS PackFile::ReadSyncPack(std::span<uint8_t> buffer, size_t byte_offset, s
     return X_STATUS_END_OF_FILE;
   }
   const size_t n = std::min(buffer.size(), size - byte_offset);
-  PackStorage* storage = pack_entry_->pack()->storage();
-  const uint64_t base = pack_entry_->data_offset();
-  if (n > kCacheSize / 2) {
+  g_pack_reads.fetch_add(1, std::memory_order_relaxed);
+  g_pack_bytes.fetch_add(n, std::memory_order_relaxed);
+  // ME3 (2026-12-24, filesystem_pack_window_kb): 64 is asset_pack.c's window. Above that, reads up to 128 KB come from
+  // the window too, and what the window already holds of a read is copied instead of read from the card again: UE3 reads
+  // a chunk's 8-byte header, its table, then its 35-130 KB of data, one right after the other.
+  const size_t window = PackWindow();
+  const bool wide = window > kCacheSize;
+  if (n > kCacheSize / 2 && (!wide || n >= std::min(window, kWideDirect))) {
     // me2-nx-deko (2026-11-01): exact repeats come from RAM (UE3's texture streaming rereads 128 KB blocks). The id is
-    // per pack entry (cache_id_: "pack:<pack file>|" + its path, never the same as a host file's).
+    // per pack entry (CacheId: "pack:<pack file>|" + its path, never the same as a host file's).
     const bool eligible = RangeCacheEligible(n);
     uint32_t id = 0;
     if (eligible) {
-      id = cache_id_;
+      id = CacheId();
       size_t got = 0;
       if (id && RangeCacheLookup(id, byte_offset, buffer.data(), n, &got)) {
         *out_bytes_read = got;
         return X_STATUS_SUCCESS;
       }
     }
-    if (!storage->ReadAt(base + byte_offset, buffer.data(), n)) return X_STATUS_UNSUCCESSFUL;
+    size_t head = 0;
+    if (wide) {
+      std::lock_guard<std::mutex> lock(cache_mutex_);
+      if (byte_offset >= cache_offset_ && byte_offset < cache_offset_ + cache_size_) {
+        head = std::min(n, size_t(cache_offset_ + cache_size_ - byte_offset));
+        std::memcpy(buffer.data(), cache_.data() + (byte_offset - cache_offset_), head);
+      }
+    }
+    if (head < n && !Fetch(byte_offset + head, buffer.data() + head, n - head, n - head, n - head)) {
+      return X_STATUS_UNSUCCESSFUL;
+    }
     *out_bytes_read = n;
     if (eligible && id) RangeCacheStore(id, byte_offset, uint32_t(n), buffer.data(), n);
     return X_STATUS_SUCCESS;
   }
-  // asset_pack.c asset_pack_read_fd: small reads come out of a 64 KB window of this file, refilled from the read
-  // position on a miss.
+  // asset_pack.c asset_pack_read_fd: small reads come out of a window of this file, refilled from the read position on a
+  // miss.
   std::lock_guard<std::mutex> lock(cache_mutex_);
   if (byte_offset < cache_offset_ || byte_offset + n > cache_offset_ + cache_size_) {
-    cache_.resize(kCacheSize);
-    cache_offset_ = byte_offset;
-    cache_size_ = std::min(kCacheSize, size - byte_offset);
-    if (!storage->ReadAt(base + byte_offset, cache_.data(), cache_size_)) {
-      cache_size_ = 0;
-      return X_STATUS_UNSUCCESSFUL;
+    if (cache_.empty()) cache_.resize(std::min(window, size));
+    // A file read on and on gets room for the rest of this window and a whole read-ahead block after it.
+    if (wide && cache_size_ && readahead::Enabled() && cache_.size() < std::min(2 * window, size)) {
+      cache_.resize(std::min(2 * window, size));
     }
+    const size_t room = std::min(cache_.size(), size - byte_offset);
+    const size_t fill = std::min(room, window);
+    size_t keep = 0;
+    if (wide && byte_offset >= cache_offset_ && byte_offset < cache_offset_ + cache_size_) {
+      keep = size_t(cache_offset_ + cache_size_ - byte_offset);
+      std::memmove(cache_.data(), cache_.data() + (byte_offset - cache_offset_), keep);
+    }
+    cache_offset_ = byte_offset;
+    cache_size_ = fill;
+    const size_t got = Fetch(byte_offset + keep, cache_.data() + keep, n - keep, std::max(fill, keep) - keep, room - keep);
+    cache_size_ = got ? keep + got : 0;
+    if (!got) return X_STATUS_UNSUCCESSFUL;
+  } else {
+    g_pack_from_window.fetch_add(1, std::memory_order_relaxed);
   }
   std::memcpy(buffer.data(), cache_.data() + (byte_offset - cache_offset_), n);
   *out_bytes_read = n;
@@ -477,6 +578,7 @@ bool PackDevice::Initialize() {
     file->allocation_size_ = rex::round_up(size_t(disk.size), size_t(bytes_per_sector()));
   }
   entry_count_ = index.entries.size();
+  if (REXCVAR_GET(filesystem_name_index)) root_entry_->FreezeChildren();
   REXFS_INFO("[pack] mounted '{}' at {}: {} files, {} directories, {:.1f} MB in {:.1f} ms",
              rex::path_to_utf8(PackPath(folder_)), mount_path(), entry_count_, directories.size() - 1,
              double(index.header.pack_size) / (1024.0 * 1024.0),

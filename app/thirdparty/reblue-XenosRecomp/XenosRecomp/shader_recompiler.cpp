@@ -11,6 +11,23 @@
 #ifdef RENUT_RECOMP
 // Stands in the vertex shader's parameter list for the kill output (hasVertexKill).
 static constexpr std::string_view KILL_OUTPUT_PLACEHOLDER = "/*renut kill output*/";
+
+// ME3 (2026-12-24, ultimate base port 916, evil_within-nx dbd9f88a): setGradientsH / setGradientsV and the 2D fetches that use
+// them (useRegGradients); three FXAA shaders of the global shader cache. RENUT_RECOMP_REG_GRADIENTS=0 in the translator's
+// environment = as before (computed gradients). The function goes into the shaders that use it, not into shader_common.h, so
+// that every other shader's text, and its cached compile, stays the same.
+static bool RegGradientsOn()
+{
+    static const bool on = [] { const char* v = std::getenv("RENUT_RECOMP_REG_GRADIENTS"); return !(v && v[0] == '0'); }();
+    return on;
+}
+static constexpr std::string_view REG_GRADIENTS_FUNCTION =
+    "float4 tfetch2DGrad(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset, float2 ddxVal, float2 ddyVal)\n"
+    "{\n"
+    "    return getTexture2D(resourceDescriptorIndex).SampleGrad(g_SamplerDescriptorHeap[samplerDescriptorIndex],\n"
+    "        texCoord + offset / getTexture2DSize(resourceDescriptorIndex), ddxVal, ddyVal);\n"
+    "}\n";
+static constexpr std::string_view LOD_DECLARATION = "\tfloat lod = 0.0;\n";
 #endif
 
 static constexpr char SWIZZLES[] = 
@@ -559,6 +576,21 @@ void ShaderRecompiler::recompile(const TextureFetchInstruction& instr, bool bicu
         println("lod = r{}.{};", instr.srcRegister, SWIZZLES[instr.srcSwizzle & 0x3]);
         return;
     }
+
+    // Port 916: the gradients that following useRegGradients fetches sample with.
+    if (isPixelShader && RegGradientsOn() &&
+        (instr.opcode == FetchOpcode::SetTextureGradientsHorz || instr.opcode == FetchOpcode::SetTextureGradientsVert))
+    {
+        usesRegGradients = true;
+        indent();
+        if (instr.isPredicated)
+            print("if ({}p0) ", instr.predCondition ? "" : "!");
+        print("{} = r{}.", instr.opcode == FetchOpcode::SetTextureGradientsHorz ? "gradH" : "gradV", instr.srcRegister);
+        for (size_t i = 0; i < 3; i++)
+            out += SWIZZLES[(instr.srcSwizzle >> (i * 2)) & 0x3];
+        out += ";\n";
+        return;
+    }
 #endif
 
 #ifdef RENUT_RECOMP
@@ -777,8 +809,15 @@ void ShaderRecompiler::recompile(const TextureFetchInstruction& instr, bool bicu
     const bool useCompLod = isPixelShader && instr.useCompLod;
     const bool explicitLod = xenosLod ? (isTextureFetch && !useCompLod)
                                       : (isTextureFetch && (!isPixelShader || instr.useRegLod));
-    const bool biasedLod = xenosLod && isTextureFetch && useCompLod && (instr.useRegLod || instr.lodBias != 0);
-    if (explicitLod)
+    // Port 916: the stored gradients replace the computed ones only, so a fetch without useCompLod keeps its explicit level.
+    const bool explicitGrad = RegGradientsOn() && isTextureFetch && useCompLod && instr.useRegGradients &&
+                              instr.dimension == TextureDimension::Texture2D;
+    if (explicitGrad)
+        usesRegGradients = true;
+    const bool biasedLod = !explicitGrad && xenosLod && isTextureFetch && useCompLod && (instr.useRegLod || instr.lodBias != 0);
+    if (explicitGrad)
+        out += "Grad";
+    else if (explicitLod)
         out += "Level";
     else if (biasedLod)
         out += "Bias";
@@ -825,7 +864,24 @@ void ShaderRecompiler::recompile(const TextureFetchInstruction& instr, bool bicu
     }
 
 #ifdef RENUT_RECOMP
-    if (xenosLod && (explicitLod || biasedLod))
+    if (explicitGrad)
+    {
+        // Port 916: in texture units when the coordinates are texels; scaled by the register LOD and the bias (2^lod, 2^bias).
+        for (const char* name : { "gradH", "gradV" })
+        {
+            if (instr.texCoordDenorm)
+                print(", ({}.xy / getTexture2DSize({}_Texture2DDescriptorIndex))", name, constNamePtr);
+            else
+                print(", {}.xy", name);
+            if (instr.useRegLod && instr.lodBias != 0)
+                print(" * exp2(lod + ({:.4f}))", instr.lodBias * 0.0625f);
+            else if (instr.useRegLod)
+                out += " * exp2(lod)";
+            else if (instr.lodBias != 0)
+                print(" * exp2({:.4f})", instr.lodBias * 0.0625f);
+        }
+    }
+    else if (xenosLod && (explicitLod || biasedLod))
     {
         // Port 417: the register LOD and the instruction's bias add up (explicit: the level; computed: the bias).
         const bool hasBias = instr.lodBias != 0;
@@ -2214,6 +2270,7 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
         out += "#define RENUT_XENOS_MUL_SELECT 1\n";
     out += include;
     out += '\n';
+    const size_t mainText = out.size();  // port 916: where the shader's own text starts
 
     isPixelShader = (shaderContainer->flags & 0x1) == 0;
     mgrShaderData = shaderData;
@@ -2896,7 +2953,7 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
         if (!(outputs & PIXEL_SHADER_OUTPUT_COLOR3)) out += "\tfloat4 oC3 = 0.0;\n";
     }
 #ifdef RENUT_RECOMP
-    out += "\tfloat lod = 0.0;\n";
+    out += LOD_DECLARATION;
     if (!isPixelShader)
     {
         // Export targets with no host output: point size and memexport address/data.
@@ -3681,6 +3738,13 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
     {
         out.replace(at, KILL_OUTPUT_PLACEHOLDER.size(),
             hasVertexKill ? "\n#ifndef __spirv__\n\t, out float oKill : SV_CullDistance0\n#endif\n" : "");
+    }
+
+    if (usesRegGradients)  // port 916
+    {
+        const size_t lodAt = out.find(LOD_DECLARATION, mainText);
+        out.insert(lodAt, "\tfloat3 gradH = 0.0;\n\tfloat3 gradV = 0.0;\n");
+        out.insert(mainText, REG_GRADIENTS_FUNCTION);
     }
 
     // banjo-nx (2026-10-17): predicated blocks of register arithmetic as select() (banjo_pred_select.h). Off with

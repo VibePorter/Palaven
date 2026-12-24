@@ -45,6 +45,7 @@ class OverlayDevice : public Device {
 
   std::unique_ptr<Device> base_;
   std::unique_ptr<Device> overlay_;
+  std::vector<Entry*> thawed_;  // base directories whose name index is rebuilt after the merge (ME3, 2026-12-24)
   std::vector<std::unique_ptr<Entry>> replaced_;  // base entries an overlay file took the place of (kept alive)
 };
 

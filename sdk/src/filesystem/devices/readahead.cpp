@@ -19,6 +19,9 @@
  * Only read-only game data (the callers check), so a stale copy cannot exist. Blocks are dropped once read past:
  * sequential data is not reread soon (the exact-range cache, sa2_io_ranges_mb, handles rereads).
  *
+ * ME3 (2026-12-24): with filesystem_pack_window_kb above 64, PackFile asks for and notes only what its window lacks
+ * (PackFile::Fetch), so a block starts where the window ends.
+ *
  * Report every 30 s while active: "[io] readahead: ...".
  */
 

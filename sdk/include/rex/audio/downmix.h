@@ -10,6 +10,8 @@
  */
 #pragma once
 
+#include <cstddef>
+
 namespace rex::audio {
 
 /**
@@ -61,5 +63,16 @@ SurroundMix GetSurroundMix();
 /// 1.0 is unity. Above unity can clip, and the output stage clamps.
 void SetOutputGain(float linear);
 float GetOutputGain();
+
+/// ME3 (2026-12-24, ultimate base port 933): audio_output_gain / audio_output_knee on `count` samples of a finished
+/// stereo mix. After the fold, not in it: the fold clamps at full scale, which would clip the peaks the gain lifts
+/// before the soft limit can round them off. A gain of 1 changes nothing. ApplyStereoGain takes the settings once a
+/// buffer (StereoGain), so a change is heard at the next buffer.
+struct StereoGain {
+  float gain = 1.0f;
+  float knee = 0.75f;
+};
+StereoGain GetStereoGain();
+void ApplyStereoGain(float* samples, size_t count, const StereoGain& g);
 
 }  // namespace rex::audio

@@ -303,6 +303,8 @@ if(MGR_RENUT_RENDERER)
                 me3_src/me3_tick_census.cpp
                 # ME3 (2026-12-23): what the long frames are made of (diagnostic, me3_hitch_ms).
                 me3_src/me3_hitches.cpp
+                # ME3 (2026-12-24): name searches and the texture wait of a start and a load (me3_export_index, me3_native_index, me3_texture_wait_ms).
+                me3_src/me3_loading.cpp
                 # ME3 (2026-12-23): only the live particles are copied for the renderer (me3_particles_live_copy).
                 me3_src/me3_particles.cpp
                 # ME3 (2026-12-23): particle effects updated on two cores (me3_particles_parallel).
@@ -311,6 +313,18 @@ if(MGR_RENUT_RENDERER)
                 me3_src/me3_particle_verts.cpp
                 # ME3 (2026-12-23): the texture streaming update without its wait (me3_texture_update).
                 me3_src/me3_texture_update.cpp
+                # ME3 (2026-12-24): fewer cache misses in the loops over actors and textures (me3_actor_updates, me3_loop_prefetch).
+                me3_src/me3_actor_updates.cpp
+                # ME3 (2026-12-24): the tick loop over all actors without calls for idle ones (me3_actor_ticks).
+                me3_src/me3_actor_ticks.cpp
+                # ME3 (2026-12-24): removing a streamed level without a long frame (me3_level_unload).
+                me3_src/me3_level_unload.cpp
+                me3_src/me3_gc_mark.cpp
+                me3_src/me3_gc_delete.cpp
+                me3_src/me3_gc_delay.cpp
+                # ME3 (2026-12-24): animations decoded four bones at a time (me3_pose_native), pose jobs keep their memory (me3_pose_buffers).
+                me3_src/me3_pose_native.cpp
+                me3_src/me3_pose_buffers.cpp
                 me3_src/me3_ab_cpu.cpp
                 # ME3 (2026-12-22): the main colour pass the same way (me3_base_batch).
                 me3_src/me3_base_batch.cpp
@@ -451,6 +465,20 @@ if(REXGLUE_PLATFORM_SWITCH)
     endif()
     if(NOT ME3_GEN_FLUSH_HOIST)
         target_compile_definitions(sa2_recomp PRIVATE REX_FLUSH_HOIST_OFF)
+    endif()
+    # ME3 (2026-12-24, work/me3_perf_map/regs_1224.md): guest accesses at a fixed offset make their address in plain C
+    # (REX_ADDR_SHARED_OFF; a negative offset still wraps at 32 bits). Port 904's form passes the pointer through an empty
+    # asm, which hides from GCC that it comes from base: every such access might then touch ctx, so the registers in ctx
+    # are written before it and read again after it. OFF gives port 904's form back; no regeneration needed.
+    if(PORT_GAME STREQUAL "me2")
+        set(_me3_plain_address OFF)
+    else()
+        set(_me3_plain_address ON)
+    endif()
+    option(ME3_GEN_PLAIN_ADDRESS "Fixed-offset guest addresses without port 904's empty asm" ${_me3_plain_address})
+    if(ME3_GEN_PLAIN_ADDRESS)
+        target_compile_definitions(sa2_recomp PRIVATE REX_ADDR_SHARED_OFF)
+        target_compile_definitions(sa2 PRIVATE REX_ADDR_SHARED_OFF)
     endif()
     # One startup-only function registers ~85k guest functions. GCC's -O3
     # optimization of that single basic block consumed >7 GB on the host.

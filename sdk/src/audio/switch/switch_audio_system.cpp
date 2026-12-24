@@ -17,6 +17,8 @@
 
 #include <rex/assert.h>
 #include <rex/audio/conversion.h>
+#include <rex/audio/downmix.h>
+#include <rex/audio/output_limit.h>
 #include <rex/audio/flags.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -371,14 +373,18 @@ void SwitchAudioSystem::FillAndAppend(size_t buffer_index) {
   // How much the mix saturates before it is clipped (the crackling in handheld mode). Counting only.
   float pico = 0.0f;
   uint32_t saturated = 0;
+  // Port 933: here, not in output.mix, which the dropout check below reads as the game mixed it.
+  const StereoGain output_gain = GetStereoGain();
   if (REXCVAR_GET(audio_mute)) {
     std::memset(samples, 0, kBufferBytes);
   } else {
     for (size_t i = 0; i < output.mix.size(); ++i) {
-      const float value = std::isfinite(output.mix[i]) ? output.mix[i] : 0.0f;
+      float value = std::isfinite(output.mix[i]) ? output.mix[i] : 0.0f;
+      if (output_gain.gain != 1.0f) value *= output_gain.gain;
       const float magnitude = std::fabs(value);
       pico = std::max(pico, magnitude);
       saturated += magnitude > 1.0f ? 1 : 0;
+      value = SoftLimit(value, output_gain.gain, output_gain.knee);  // a gain of 1 or less: unchanged
       samples[i] = static_cast<s16>(std::lrint(std::clamp(value, -1.0f, 1.0f) * 32767.0f));
       pcm_nonzero |= samples[i] != 0;
     }

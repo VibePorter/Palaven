@@ -313,8 +313,12 @@ int main(int argc, char** argv) {
     // and the TU's patched ones) is one chunk that starts at 0; from 4 the whole file was never decompressed.
     for (size_t off = 0; off + 16 <= d.size(); ++off) {
       // ME2: the second word is the block size (0x20000), standard UE3; Mass Effect 1 repeats the tag there.
-      if (BE(&d[off]) != 0x9E2A83C1u || (BE(&d[off + 4]) != 0x9E2A83C1u && BE(&d[off + 4]) != 0x20000u)) continue;
-      const uint32_t csize = BE(&d[off + 8]), usize = BE(&d[off + 12]);
+      // ME3 (2026-12-24): the fully compressed packages (Startup, SFXGame, Engine, ...) have this header in little-endian
+      // (C1 83 2A 9E); they were taken for uncompressed files, so their shaders were never seen.
+      const bool le = BE(&d[off]) == 0xC1832A9Eu;
+      const auto word = [&](size_t at) { return le ? __builtin_bswap32(BE(&d[at])) : BE(&d[at]); };
+      if (word(off) != 0x9E2A83C1u || (word(off + 4) != 0x9E2A83C1u && word(off + 4) != 0x20000u)) continue;
+      const uint32_t csize = word(off + 8), usize = word(off + 12);
       if (usize == 0 || usize > 0x4000000 || csize == 0 || csize > d.size()) continue;
       const size_t nblocks = (usize + 0x1FFFF) / 0x20000;
       const size_t hdr = off + 16;
@@ -322,8 +326,8 @@ int main(int argc, char** argv) {
       if (data > d.size()) continue;
       uint64_t sum_c = 0, sum_u = 0;
       for (size_t k = 0; k < nblocks; ++k) {
-        sum_c += BE(&d[hdr + k * 8]);
-        sum_u += BE(&d[hdr + k * 8 + 4]);
+        sum_c += word(hdr + k * 8);
+        sum_u += word(hdr + k * 8 + 4);
       }
       if (sum_c != csize || sum_u != usize || data + csize > d.size()) continue;
       std::vector<uint8_t> out(usize);
@@ -331,7 +335,7 @@ int main(int argc, char** argv) {
       bool ok = true;
       size_t good = 0;
       for (size_t k = 0; k < nblocks; ++k) {
-        const uint32_t bc = BE(&d[hdr + k * 8]), bu = BE(&d[hdr + k * 8 + 4]);
+        const uint32_t bc = word(hdr + k * 8), bu = word(hdr + k * 8 + 4);
         // ME3 (2026-12-22): a block whose two sizes are equal is stored as it is (the engine copies it). Decoding it
         // failed and left zeros, and every shader in or across it was lost (8 shaders captured on the console).
         bool block_ok = bc == bu;

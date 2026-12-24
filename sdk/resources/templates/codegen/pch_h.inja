@@ -143,7 +143,10 @@ extern PPCFuncMapping PPCFuncMappings[];
 #define REX_RAW_ADDR(x) (base + (u32)(x) + REX_PHYS_HOST_OFFSET(x))
 // dcbt / dcbtst with the generator's dcbt_prefetch option: the host's prefetch of the same address.
 #ifndef REX_PREFETCH
-#define REX_PREFETCH(x, write) __builtin_prefetch((const void*)REX_RAW_ADDR(x), (write))
+// ME3 (2026-12-24): the 360's cache lines are 128 bytes, the host's 64: both halves.
+#define REX_PREFETCH(x, write)                                             \
+  (__builtin_prefetch((const void*)REX_RAW_ADDR(x), (write)),               \
+   __builtin_prefetch((const void*)((uintptr_t)REX_RAW_ADDR(x) ^ 64), (write)))
 #endif
 
 #define REX_LOAD_U8(x) (*(volatile u8*)(base + (u32)(x) + REX_PHYS_HOST_OFFSET(x)))

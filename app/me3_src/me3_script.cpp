@@ -43,6 +43,14 @@ REX_EXTERN(sub_82853598);
 REX_EXTERN(__imp__sub_824873B8);
 REX_EXTERN(__imp__sub_82489158);
 REX_EXTERN(__imp__sub_8248B6C0);
+REX_EXTERN(sub_8248A970);  // with me3_offline_menu.cpp's hooks
+REX_EXTERN(sub_8248B668);
+
+REXCVAR_DEFINE_BOOL(me3_script_menu_hooks, true, "ME3",
+                    "me3_script_native: the calls and the 'true' of the main menu's own scripts go through the hooks of "
+                    "me3_offline_menu.cpp (480p title scene, hidden Multiplayer entry and EA footer, ticker, Reaper map, "
+                    "Communicating sign). Without it they were passed over (B88 to B90). false: as in B90")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace {
 
@@ -371,6 +379,34 @@ struct Replay {
 
 u32 CallScript(ARGS, u32 st, u32 obj, u32 out, u32 function);
 
+// 2026-12-24: the scripts me3_offline_menu.cpp and me3_network_indicator.cpp look for, by the size of their bytecode (the
+// hook does the exact match), and the ticker's AddTickerMessage call, by its first parameters. code: after the opcode.
+bool MenuCall(u8* base, u32 st, u32 code) {
+  static const bool on = REXCVAR_GET(me3_script_menu_hooks);
+  if (!on) return false;
+  const u32 function = R32(st + 0x14);
+  if (!function) return false;
+  switch (R32(function + 0x50)) {
+    case 0x2B:   // War Assets terminal
+    case 0x4E:   // its military score
+    case 0x58:   // left monitor opens
+    case 0xA5:   // LoadSaveFromCallback
+    case 0xAC:   // Communicating
+    case 0xEE:   // CloseEANetworking
+    case 0x1C5:  // title panel removed
+    case 0x1D8:  // MainMenu.SetOnlineState
+    case 0x218:  // new game
+      return true;
+    default:
+      return R32(code + 8) == 0x24071220u;
+  }
+}
+// 'true' in RootList's visibility test (Multiplayer entry); the two places' next bytes.
+bool MenuTrue(u8* base, u32 code) {
+  static const bool on = REXCVAR_GET(me3_script_menu_hooks);
+  return on && ((R8(code) == 0x04 && R8(code + 1) == 0x3A) || (R8(code) == 0x06 && R8(code + 1) == 0x00));
+}
+
 // A dynamic array's element, index and array known (sub_824873B8).
 u32 Element(ARGS, u32 st, u32 obj, u32 out, u32 index) {
   const u32 property = R32(kProperty), array = R32(kPropAddr);
@@ -509,7 +545,10 @@ u32 Exec(ARGS, u32 kind, u32 op, u32 st, u32 obj, u32 out) {
       return Put(PASS, out, at && (R32(property + 0x80) & R32(at)) ? 1 : 0);
     }
     case kZero: return Put(PASS, out, 0);
-    case kOne: return Put(PASS, out, 1);
+    case kOne:
+      if (out && MenuTrue(base, code)) [[unlikely]]
+        return CallHandler(PASS, [&] { sub_8248B668(ctx, base); }, st, obj, out);
+      return Put(PASS, out, 1);
     case kByte:
       W32(st + 0x1C, code + 1);
       return PutByte(PASS, out, R8(code));
@@ -613,6 +652,8 @@ u32 Exec(ARGS, u32 kind, u32 op, u32 st, u32 obj, u32 out) {
       return CallHandler(PASS, [&] { REX_CALL_INDIRECT_FUNC(target); }, st, R32(st + 0x18), out);
     }
     case kCallFinal:
+      if (MenuCall(base, st, code)) [[unlikely]]
+        return CallHandler(PASS, [&] { sub_8248A970(ctx, base); }, st, obj, out);
       W32(st + 0x1C, code + 8);
       return CallScript(PASS, st, obj, out, R32(code + 4));
     case kCallIndex:

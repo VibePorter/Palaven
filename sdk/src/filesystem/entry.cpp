@@ -51,7 +51,38 @@ bool Entry::is_read_only() const {
   return device_->is_read_only();
 }
 
+namespace {
+uint32_t NameHash(const std::string_view name) {
+  uint32_t h = 2166136261u;
+  for (const char c : name) {
+    h ^= uint8_t(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);  // ASCII only, as utf8_equal_case
+    h *= 16777619u;
+  }
+  return h;
+}
+}  // namespace
+
+void Entry::FreezeChildren() {
+  auto index = std::make_unique<std::vector<std::pair<uint32_t, uint32_t>>>();
+  index->reserve(children_.size());
+  for (uint32_t i = 0; i < children_.size(); ++i) {
+    index->emplace_back(NameHash(children_[i]->name()), i);
+    if (children_[i]->attributes() & kFileAttributeDirectory) children_[i]->FreezeChildren();
+  }
+  std::sort(index->begin(), index->end());  // equal names: the first child wins, as in the search below
+  child_index_ = std::move(index);
+}
+
 Entry* Entry::GetChild(const std::string_view name) {
+  if (child_index_) {
+    const std::pair<uint32_t, uint32_t> key(NameHash(name), 0);
+    for (auto it = std::lower_bound(child_index_->begin(), child_index_->end(), key);
+         it != child_index_->end() && it->first == key.first; ++it) {
+      Entry* child = children_[it->second].get();
+      if (child->name().size() == name.size() && rex::string::utf8_equal_case(child->name(), name)) return child;
+    }
+    return nullptr;
+  }
   auto global_lock = global_critical_region_.Acquire();
   // The size test is exact, not just a hint: the fold is ASCII-only, so any two
   // names it calls equal hold the same bytes per codepoint. It skips the UTF-8
@@ -104,6 +135,7 @@ Entry* Entry::CreateEntry(const std::string_view name, uint32_t attributes) {
   if (!entry) {
     return nullptr;
   }
+  ThawChildren();
   children_.push_back(std::move(entry));
   // TODO(benvanik): resort? would break iteration?
   Touch();
@@ -121,6 +153,7 @@ bool Entry::Delete(Entry* entry) {
   if (!DeleteEntryInternal(entry)) {
     return false;
   }
+  ThawChildren();
   for (auto it = children_.begin(); it != children_.end(); ++it) {
     if (it->get() == entry) {
       children_.erase(it);

@@ -17,6 +17,11 @@
 // effect is packed for the render thread (sub_82A6DD80) and handed over by a render command. The packing is done ahead,
 // on both cores; the game then finds the packed data and queues its commands itself, in its own order. An effect whose
 // packing would queue commands of its own (both of its buffers in use; old data to be deleted) is left to the game.
+//
+// 2026-12-24: one call to wake the helper cost the game thread ~0.4 ms a frame in B89's fights (work/me3_perf_map/wakes_1224.md). The
+// helper ranks above the game's threads and may run on core 3, where the game thread is at times: it then took the game thread's core and
+// did the work in its place. me3_particles_second_helper (A/B 278) wakes one of two helpers, the one that can not run where the game
+// thread is; me3_particles_alone_us (A/B 279) wakes nobody for a small batch.
 #include "../generated/default/sa2_pch.h"
 
 #include <rex/cvar.h>
@@ -52,6 +57,15 @@ REXCVAR_DEFINE_STRING(me3_particles_parallel_cores, "A:3", "ME3",
                       "Switch, me3_particles_parallel: the helper's cores, \"MASK[:PREFERRED]\" in hex; not core 0 (UE3's render thread) "
                       "nor 2 (the game thread, which works beside it). Empty = any")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_particles_second_helper, false, "ME3",
+                    "me3_particles_parallel: a second helper with cores of its own; the game thread wakes the one that can not run on "
+                    "the core it is on itself, so that the helper never takes its core (A/B 278)");
+REXCVAR_DEFINE_STRING(me3_particles_second_cores, "6:2", "ME3",
+                      "Switch, me3_particles_second_helper: its cores, like me3_particles_parallel_cores")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(me3_particles_alone_us, 0, "ME3",
+                     "me3_particles_parallel: a batch that took less than this many microseconds in all lately is done by the game "
+                     "thread alone, waking a helper costs more than it saves (0 = always wake; A/B 279)");
 REXCVAR_DEFINE_INT32(me3_particles_parallel_log, 0, "ME3",
                      "Diagnostic: 1 = log what me3_particles_parallel did every 10 s; 2 = the same with the helper idle "
                      "(all on the game thread)");
@@ -73,6 +87,10 @@ REX_EXTERN(__imp__sub_82ADCB80);
 REX_EXTERN(__imp__sub_8257ACE0);
 REX_EXTERN(__imp__sub_82C72990);
 REX_EXTERN(__imp__sub_82C72BD0);
+
+namespace banjo::renut_gpu {
+bool Me3AbTargetOn(int target);  // 244, 245, 256, 278, 279
+}
 
 namespace {
 
@@ -322,9 +340,9 @@ void Emitters(PPCContext& ctx, uint8_t* base, uint32_t component, double step) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The helper.
+// The helpers.
 
-thread_local bool t_in_job;  // on both threads while they share work
+thread_local bool t_in_job;  // on every thread while they share work
 
 struct SoundCall {
   uint32_t effect;  // index in g_waiting
@@ -332,7 +350,7 @@ struct SoundCall {
   double step;
   bool update;
 };
-std::vector<SoundCall> g_sounds[2];  // noted by the game thread, by the helper
+std::vector<SoundCall> g_sounds[3];  // noted by the game thread, by each helper
 thread_local uint32_t t_effect;
 thread_local std::vector<SoundCall>* t_sounds;
 
@@ -349,10 +367,12 @@ struct Job {
   uint32_t cost;
 };
 
+enum JobKind { kUpdateJobs, kPackJobs, kOtherJobs, kJobKinds };
+
 class Helper {
  public:
-  // Runs every job once, on this thread and the helper; returns when all are done.
-  void Run(PPCContext& ctx, uint8_t* base, std::vector<Job>& jobs, me3::ParallelTimes& times, bool alone) {
+  // Runs every job once, on this thread and a helper; returns when all are done.
+  void Run(PPCContext& ctx, uint8_t* base, std::vector<Job>& jobs, me3::ParallelTimes& times, bool alone, JobKind kind) {
     const auto start = Clock::now();
     std::sort(jobs.begin(), jobs.end(), [](const Job& x, const Job& y) { return x.cost > y.cost; });
     const uint32_t count = uint32_t(jobs.size());
@@ -362,14 +382,22 @@ class Helper {
     done_.store(0, std::memory_order_relaxed);
     helper_ns_.store(0, std::memory_order_relaxed);
     helper_jobs_.store(0, std::memory_order_relaxed);
-    alone = alone || count < 2 || !Started();
+    const int32_t least_us = REXCVAR_GET(me3_particles_alone_us);
+    const bool small = least_us > 0 && usual_ns_[kind] && usual_ns_[kind] < uint64_t(least_us) * 1000 && banjo::renut_gpu::Me3AbTargetOn(279);
+    times.small += small;
+    alone = alone || small || count < 2;
+    Worker* worker = alone ? nullptr : Pick();
     next_.store(uint64_t(count) << 32, std::memory_order_release);
-    if (!alone) {
-      {
-        std::lock_guard lock(mutex_);
-        ++batch_;
+    if (worker) {
+      // A helper that was woken but has no core yet owns its mutex already (Horizon hands it over at the wake): only for one that
+      // sleeps is the mutex taken. One that is awake looks at its batch number before it sleeps again.
+      worker->batch.fetch_add(1, std::memory_order_seq_cst);
+      if (worker->asleep.exchange(false, std::memory_order_seq_cst)) {
+        { std::lock_guard lock(worker->mutex); }
+        worker->wake.notify_one();
       }
-      wake_.notify_one();
+      ++times.woken;
+      times.second += worker == &workers_[1];
     }
     const uint32_t mine = Work(ctx);
     const auto finished = Clock::now();
@@ -390,6 +418,9 @@ class Helper {
     times.game_ns += Ns(finished - start);
     times.wait_ns += Ns(end - finished);
     times.helper_ns += helper_ns_.load(std::memory_order_relaxed);
+    // What a batch of this kind takes in all, smoothed; one long interruption of this thread counts as twice the usual at most.
+    const uint64_t took = Ns(finished - start) + helper_ns_.load(std::memory_order_relaxed), usual = usual_ns_[kind];
+    usual_ns_[kind] = usual ? (usual * 7 + std::min(took, usual * 2 + 1000)) / 8 : std::max<uint64_t>(took, 1);
   }
 
  private:
@@ -401,40 +432,77 @@ class Helper {
 #endif
   }
 
-  bool Started() {
-    if (thread_) return true;
-    if (failed_) return false;
+  struct Worker {
+    rex::system::object_ref<rex::system::XHostThread> thread;
+    bool failed = false;
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::atomic<uint64_t> batch{0};
+    std::atomic<bool> asleep{false};  // set by the helper before its last look at `batch`, cleared by whoever wakes it
+  };
+
+  // The helper to wake: the first, or with me3_particles_second_helper the one that can not run on this thread's core.
+  Worker* Pick() {
+    if (REXCVAR_GET(me3_particles_second_helper) && banjo::renut_gpu::Me3AbTargetOn(278)) {
+#if REX_PLATFORM_SWITCH
+      static const Me3Cores first = Me3ParseCores(REXCVAR_GET(me3_particles_parallel_cores), unsigned(RexSwitchProcessCoreMask()));
+      static const Me3Cores second = Me3ParseCores(REXCVAR_GET(me3_particles_second_cores), unsigned(RexSwitchProcessCoreMask()));
+      const int which = Me3PickHelper(first, second, RexSwitchCurrentCore());
+#else
+      // The PC's threads have no fixed cores: by turns, so that both helpers are exercised.
+      const int which = int(++turn_ & 1);
+#endif
+      if (which == 1 && Started(1)) return &workers_[1];
+    }
+    return Started(0) ? &workers_[0] : nullptr;
+  }
+
+  bool Started(int index) {
+    Worker& w = workers_[index];
+    if (w.thread) return true;
+    if (w.failed) return false;
     auto* kernel = rex::system::kernel_state();
     if (!kernel) return false;
-    thread_ = rex::system::object_ref<rex::system::XHostThread>(
-        new rex::system::XHostThread(kernel, 256 * 1024, 0, [this]() { return Loop(); }));
-    thread_->set_name("ME3 particles");
-    if (thread_->Create() != 0) {
-      REXLOG_WARN("[particles] the helper thread could not be made; the game thread does the work");
-      thread_.reset();
-      failed_ = true;
+    w.thread = rex::system::object_ref<rex::system::XHostThread>(
+        new rex::system::XHostThread(kernel, 256 * 1024, 0, [this, index]() { return Loop(index); }));
+    w.thread->set_name(index ? "ME3 particles 2" : "ME3 particles");
+    if (w.thread->Create() != 0) {
+      REXLOG_WARN("[particles] helper thread {} could not be made; {} does the work", index + 1, index ? "the first" : "the game thread");
+      w.thread.reset();
+      w.failed = true;
       return false;
     }
-    REXLOG_INFO("[particles] helper thread started");
+    REXLOG_INFO("[particles] helper thread {} started", index + 1);
     return true;
   }
 
-  int Loop() {
-    Me3HelperCores("ME3 particles", REXCVAR_GET(me3_particles_parallel_cores));
+  int Loop(int index) {
+    Worker& w = workers_[index];
+    if (index)
+      Me3HelperCores("ME3 particles 2", REXCVAR_GET(me3_particles_second_cores));
+    else
+      Me3HelperCores("ME3 particles", REXCVAR_GET(me3_particles_parallel_cores));
     PPCContext& ctx = *rex::system::XThread::GetCurrentThread()->thread_state()->context();
     ctx.fpscr.InitHost();
     uint64_t seen = 0;
     for (;;) {
       {
-        std::unique_lock lock(mutex_);
-        wake_.wait(lock, [&] { return batch_ != seen; });
-        seen = batch_;
+        std::unique_lock lock(w.mutex);
+        // Marked before every sleep, not once: a game thread that was held up between its two steps in Run clears the mark late, for
+        // a batch this helper has finished already. Its notify then brings the helper back here (found by work/wake_1224/helper_test).
+        w.wake.wait(lock, [&] {
+          w.asleep.store(true, std::memory_order_seq_cst);
+          return w.batch.load(std::memory_order_seq_cst) != seen;
+        });
+        w.asleep.store(false, std::memory_order_seq_cst);
+        seen = w.batch.load(std::memory_order_seq_cst);
       }
-      Work(ctx, true);
+      Work(ctx, uint32_t(index) + 1);
     }
   }
 
-  uint32_t Work(PPCContext& ctx, bool helper = false) {
+  // `helper`: 0 = the game thread. A helper that woke late can join a later batch, beside the one that was woken for it.
+  uint32_t Work(PPCContext& ctx, uint32_t helper = 0) {
     uint32_t mine = 0;
     for (;;) {
       // Count and next index in one word: an index taken late can not be read against another batch's count.
@@ -460,11 +528,11 @@ class Helper {
     }
   }
 
-  rex::system::object_ref<rex::system::XHostThread> thread_;
-  bool failed_ = false;
+  Worker workers_[2];
+  uint32_t turn_ = 0;
+  uint64_t usual_ns_[kJobKinds] = {};  // game thread only
   std::mutex mutex_;
-  std::condition_variable wake_, finished_;
-  uint64_t batch_ = 0;
+  std::condition_variable finished_;
   std::vector<Job>* jobs_ = nullptr;
   uint8_t* base_ = nullptr;
   uint32_t fpscr_ = 0;  // the game thread's rounding and flush bits
@@ -506,7 +574,7 @@ void RunEmitters(PPCContext& ctx, uint8_t* base, uint32_t component, uint32_t ef
 
 // The sounds an effect asked for, with the emitter's time as it was then.
 void PlaySounds(PPCContext& ctx, uint8_t* base, uint32_t effect) {
-  for (const auto& list : g_sounds) {  // an effect's calls are all in one of the two
+  for (const auto& list : g_sounds) {  // an effect's calls are all in one of them
     for (const SoundCall& c : list) {
       if (c.effect != effect) continue;
       const uint32_t now = L32(base, c.emitter + 0x70);
@@ -529,6 +597,11 @@ void PlaySounds(PPCContext& ctx, uint8_t* base, uint32_t effect) {
 // The effect's emitters or template were taken away since its head ran: the game would have found them gone too.
 bool Gone(const uint8_t* base, uint32_t component) { return !L32(base, component + 0x290) || !L32(base, component + 0x1F4); }
 
+void LogWakes(const char* what, const me3::ParallelTimes& t) {
+  REXLOG_INFO("[particles] {}: {} batches, a helper woken for {} ({} times the second); {} left to the game thread as too small", what, t.runs,
+              t.woken, t.second, t.small);
+}
+
 void Report() {
   Stats& s = g_stats;
   const auto now = Clock::now();
@@ -545,6 +618,7 @@ void Report() {
               "{:.0f} frames",
               double(s.head_ns) / us, double(s.times.game_ns) / us, double(s.times.wait_ns) / us, double(s.tail_ns) / us,
               double(s.times.helper_ns) / us, f);
+  LogWakes("update", s.times);
   REXLOG_INFO("[particles] in place, us a frame: emitter class {:.1f}, module {:.1f}, events {:.1f}, other {:.1f}",
               double(s.in_place_ns[kEmitterClass]) / us, double(s.in_place_ns[kModule]) / us, double(s.in_place_ns[kEvents]) / us,
               double(s.in_place_ns[kOdd]) / us);
@@ -593,7 +667,7 @@ void Join(PPCContext& ctx, uint8_t* base) {
   }
   ++t_nested;
   if (!g_jobs.empty())
-    TheHelper().Run(ctx, base, g_jobs, g_stats.times, REXCVAR_GET(me3_particles_parallel_log) == 2);
+    TheHelper().Run(ctx, base, g_jobs, g_stats.times, REXCVAR_GET(me3_particles_parallel_log) == 2, kUpdateJobs);
   for (const Waiting& w : late) Emitters(ctx, base, w.component, w.step);
   --t_nested;
   const auto start = Clock::now();
@@ -763,7 +837,7 @@ void PackAhead(PPCContext& ctx, uint8_t* base, uint32_t manager) {
   g_pack_stats.check_ns += Ns(Clock::now() - start);
   if (g_jobs.empty()) return;
   const uint32_t written = L32(base, kRing + 0x10);
-  TheHelper().Run(ctx, base, g_jobs, g_pack_stats.times, REXCVAR_GET(me3_particles_parallel_log) == 2);
+  TheHelper().Run(ctx, base, g_jobs, g_pack_stats.times, REXCVAR_GET(me3_particles_parallel_log) == 2, kPackJobs);
   if (L32(base, kRing + 0x10) != written) {
     if (!g_pack_stats.ring_moved++) REXLOG_WARN("[particles] a render command was queued while effects were packed ahead");
   }
@@ -793,15 +867,12 @@ void ReportPacks() {
               double(s.why[kPackOwner]) / f, double(s.why[kBuffers]) / f, double(s.why[kOldData]) / f, s.unused, s.ring_moved);
   REXLOG_INFO("[particles] packing ahead, us a frame: check {:.1f}, own {:.1f}, waiting {:.1f}; helper {:.1f}; {:.0f} frames",
               double(s.check_ns) / us, double(s.times.game_ns) / us, double(s.times.wait_ns) / us, double(s.times.helper_ns) / us, f);
+  LogWakes("packing", s.times);
   s = PackStats{};
   s.since = now;
 }
 
 }  // namespace
-
-namespace banjo::renut_gpu {
-bool Me3AbTargetOn(int target);  // 244, 245, 256
-}
 
 namespace me3 {
 
@@ -809,7 +880,7 @@ void RunParticleJobs(PPCContext& ctx, uint8_t* base, const ParallelJob* jobs, si
   static std::vector<Job> list;
   list.clear();
   for (size_t i = 0; i < count; ++i) list.push_back({jobs[i].run, jobs[i].a, jobs[i].b, 0.0, jobs[i].cost});
-  TheHelper().Run(ctx, base, list, times, REXCVAR_GET(me3_particles_parallel_log) == 2);
+  TheHelper().Run(ctx, base, list, times, REXCVAR_GET(me3_particles_parallel_log) == 2, kOtherJobs);
 }
 
 void ParticleTick(PPCContext& ctx, uint8_t* base) {

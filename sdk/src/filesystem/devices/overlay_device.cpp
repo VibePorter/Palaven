@@ -50,6 +50,8 @@ bool OverlayDevice::Initialize() {
   if (!root) return true;
   uint32_t replaced = 0, added = 0;
   MergeDir(root, "", replaced, added);
+  for (Entry* dir : thawed_) dir->FreezeChildren();  // the pack's name index (ME3, 2026-12-24)
+  thawed_.clear();
   REXFS_INFO("[overlay] {} file(s) replace the game's, {} added", replaced, added);
   return true;
 }
@@ -64,6 +66,10 @@ void OverlayDevice::MergeDir(Entry* dir, const std::string& rel, uint32_t& repla
     Entry* base_dir = base_->ResolvePath(rel);
     if (!base_dir || !(base_dir->attributes() & kFileAttributeDirectory)) continue;
     auto link = std::make_unique<OverlayLinkEntry>(base_dir->device(), base_dir, path, child.get());
+    if (base_dir->frozen()) {
+      base_dir->ThawChildren();
+      thawed_.push_back(base_dir);
+    }
     auto& list = base_dir->children_;
     bool done = false;
     for (auto& slot : list) {

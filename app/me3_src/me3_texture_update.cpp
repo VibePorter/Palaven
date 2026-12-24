@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "me3_ab_cpu.h"
+#include "me3_actor_updates.h"
 
 REXCVAR_DEFINE_BOOL(me3_texture_update, false, "ME3",
                     "Texture streaming update: do its four small jobs on the game thread with our own code instead of waiting "
@@ -103,8 +104,13 @@ bool On() { return REXCVAR_GET(me3_texture_update) && banjo::renut_gpu::Me3AbTar
 
 // sub_82AE4BE0 with sub_825EACF8 and sub_825EB580.
 void Walk(uint8_t* base, uint32_t records, uint32_t count, float now) {
+  const bool fetch = me3::g_loop_prefetch.load(std::memory_order_relaxed);  // 2026-12-24: the records too
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t record = records + i * kRecord;
+    if (fetch) {
+      __builtin_prefetch(base + record + 16 * kRecord, 1);
+      __builtin_prefetch(base + record + 16 * kRecord + 0x40, 1);
+    }
     if (i + 8 < count)
       if (const uint32_t ahead = Read32(base, record + 8 * kRecord)) {
         __builtin_prefetch(base + ahead + 0x3C);

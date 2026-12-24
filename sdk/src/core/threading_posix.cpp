@@ -136,6 +136,21 @@ REXCVAR_DEFINE_INT32(thread_event_set_spin, 0, "Threading",
                      "(0 = none, as before; 100 is about a microsecond or two). Read at the first signal")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// ME3 (2026-12-24): what that spin could not help with (console profile of B89, a fight: 0.89 % of the game thread still slept in the
+// kernel for the mutex of an event it sets). Horizon hands the mutex to a waiter when it wakes it, and that waiter may then queue for
+// a core for milliseconds, so the next Set of the same event slept until the waiter had run. Set now needs the mutex only when a thread is
+// blocked on the event and the event was not signalled yet:
+//  - false -> true is an exchange, without the mutex. If it was true already nothing changes: whoever made it true wakes the waiters;
+//    the exchange still publishes this thread's writes to the waiter that takes the signal.
+//  - true -> false (a wait that takes the signal, Reset) stays under the mutex and is an exchange as well, so that it reads the last
+//    Set's true and with it that thread's writes. A plain store could throw away a Set that came after the waiter's test.
+//  - a waiter raises cond_waiters_ (under the mutex) before its last test of the event; both sides are sequentially consistent: either it
+//    sees the signal, or Set sees the waiter, passes through the mutex (the waiter is then before its test or blocked) and notifies.
+REXCVAR_DEFINE_BOOL(thread_event_set_lockfree, false, "Threading",
+                    "Setting an event takes its mutex only when a thread is blocked on it and it was not signalled yet. "
+                    "false = the mutex at every Set, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
 std::atomic<int64_t> g_event_set_spin{std::numeric_limits<int64_t>::min()};
 // The mutex of an event that is being set. The same lock in the end; only the first tries do not sleep.
@@ -156,6 +171,15 @@ inline void LockForSet(std::mutex& m) {
 // on every release and wait). Every thread latches the same value (the cvar is read once the config is loaded).
 std::atomic<int8_t> g_semaphore_wake_one{-1};
 std::atomic<int8_t> g_mutant_lockfree{-1};
+std::atomic<int8_t> g_event_lockfree{-1};
+inline bool EventLockfree() {
+  int8_t v = g_event_lockfree.load(std::memory_order_relaxed);
+  if (v < 0) [[unlikely]] {
+    v = REXCVAR_GET(thread_event_set_lockfree) ? 1 : 0;
+    g_event_lockfree.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
 inline bool SemaphoreWakeOne() {
   int8_t v = g_semaphore_wake_one.load(std::memory_order_relaxed);
   if (v < 0) [[unlikely]] {
@@ -543,7 +567,9 @@ class PosixConditionBase {
       // its notify could wake. A thread that arrives later finds the state already changed and does not block.
       // ME3 port 146 (thread_mutant_release_lockfree): a sequentially consistent increment, before the predicate's
       // last test in the wait below, so a mutant's release without the mutex either is seen by that test or sees this.
-      if (MutantLockfree())
+      // thread_event_set_lockfree: the same for an event's Set.
+      const bool count_atomic = MutantLockfree() || EventLockfree();
+      if (count_atomic)
         __atomic_fetch_add(&cond_waiters_, 1u, __ATOMIC_SEQ_CST);
       else
         ++cond_waiters_;
@@ -558,7 +584,7 @@ class PosixConditionBase {
         executed = cond_.wait_for(lock, timeout, predicate);
 #endif
       }
-      if (MutantLockfree())  // ME3 port 146: read without the mutex by a mutant's release
+      if (count_atomic)  // ME3 port 146: read without the mutex by a mutant's release (and by an event's Set)
         __atomic_fetch_sub(&cond_waiters_, 1u, __ATOMIC_SEQ_CST);
       else
         --cond_waiters_;
@@ -804,10 +830,20 @@ class PosixCondition<Event> : public PosixConditionBase {
 
   bool Signal() override {
     uint32_t waiters;
-    {
+    if (EventLockfree()) {  // see thread_event_set_lockfree
+      if (signal_.exchange(true, std::memory_order_seq_cst)) {
+        REX_SYS_COUNT(rex::syscount::kSignalIdle, 1);
+        return true;
+      }
+      waiters = __atomic_load_n(&cond_waiters_, __ATOMIC_SEQ_CST);
+      if (waiters != 0) {
+        LockForSet(mutex_);
+        mutex_.unlock();
+      }
+    } else {
       LockForSet(mutex_);
       std::unique_lock<std::mutex> lock(mutex_, std::adopt_lock);
-      signal_ = true;
+      signal_.store(true, std::memory_order_relaxed);
       waiters = cond_waiters_;
     }
     // Notified after the lock is released: a woken waiter (on Horizon the XMA decoder runs above the guest
@@ -819,17 +855,24 @@ class PosixCondition<Event> : public PosixConditionBase {
 
   void Reset() {
     auto lock = std::unique_lock<std::mutex>(mutex_);
-    signal_ = false;
+    Clear();
   }
 
  private:
-  inline bool signaled() const override { return signal_; }
+  inline bool signaled() const override { return signal_.load(std::memory_order_seq_cst); }
   inline void post_execution() override {
     if (!manual_reset_) {
-      signal_ = false;
+      Clear();
     }
   }
-  bool signal_;
+  // Under mutex_. An exchange, not a store: it must read the last Set's true (thread_event_set_lockfree).
+  void Clear() {
+    if (EventLockfree())
+      signal_.exchange(false, std::memory_order_seq_cst);
+    else
+      signal_.store(false, std::memory_order_relaxed);
+  }
+  std::atomic<bool> signal_;
   const bool manual_reset_;
 };
 

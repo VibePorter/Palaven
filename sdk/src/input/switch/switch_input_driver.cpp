@@ -22,12 +22,16 @@
 
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
+#include <rex/input/rumble_sender.h>
 #include <rex/logging.h>
 #include <rex/ui/keybinds.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/virtual_key.h>
 
 #include <switch.h>
+
+extern "C" bool RexSwitchSetCurrentThreadMask(int preferred, unsigned long long mask);  // core/threading_switch.cpp
+extern "C" unsigned long long RexSwitchProcessCoreMask(void);
 
 // Face buttons. By position (the default since 2026-10-07, the user's choice): as on the Xbox 360 pad the game was
 // made for, the bottom button (B on Switch controllers) acts as A, the right one (A) as B, the left one (Y) as X and
@@ -74,6 +78,13 @@ REXCVAR_DEFINE_INT32(input_switch_disconnect_grace_ms, 1000, "Input",
                      "the game is told it is gone (a Bluetooth hiccup or a layout change clears in well under a "
                      "second); a controller that connects meanwhile (the handheld's Joy-Cons taken off, a new pad) ends "
                      "it at once. 0: reported at once, as before");
+
+// ME3 (2026-12-24, work/me3_perf_map/rumble_1224.md): B89's fight recording put 0.72 % of the game thread (0.18 ms a
+// frame on average, more in the frames that shake) in hidSendVibrationValues, a request that blocks until HID answers.
+REXCVAR_DEFINE_BOOL(input_rumble_async, false, "Input",
+                    "The controller's vibration is sent by a thread of its own; the game's thread only leaves the "
+                    "newest value for it (it can arrive up to 8 ms later). false: sent on the game's thread, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_BOOL(input_switch_diagnostic_shortcuts, false, "Input",
                     "Enable diagnostic controller chords: L+R+ZL toggles GPU A/B tests; "
@@ -579,6 +590,93 @@ struct SwitchInputDriver::Slot {
   GyroState gyro;  // input_gyro
 };
 
+namespace {
+
+struct VibrationTarget {
+  std::array<HidVibrationDeviceHandle, 2> handles{};
+  int count = 0;
+};
+
+// The two motors' XInput values as HD rumble. Blocks until HID answers.
+Result SendVibration(const VibrationTarget& target, uint16_t left, uint16_t right) {
+  // XInput's left motor is the heavy low-frequency one, the right motor the
+  // light high-frequency one.
+  HidVibrationValue value{};
+  value.amp_low = float(left) / 65535.0f;
+  value.freq_low = 160.0f;
+  value.amp_high = float(right) / 65535.0f;
+  value.freq_high = 320.0f;
+  const std::array<HidVibrationValue, 2> values = {value, value};
+  return hidSendVibrationValues(target.handles.data(), values.data(), target.count);
+}
+
+}  // namespace
+
+// input_rumble_async: RumbleSender's thread. Above the guest threads (0x3B): were it left waiting for a busy core, a
+// pad would go on shaking after the game stopped it. Not on core 0, which UE3's render thread has to itself.
+struct SwitchInputDriver::RumbleThread {
+  static constexpr int kPriority = 0x2C;
+  static constexpr size_t kStack = 0x10000;  // it logs
+  static constexpr unsigned long long kCores = 0xE;
+
+  static std::unique_ptr<RumbleThread> Start() {
+    auto self = std::make_unique<RumbleThread>();
+    Result rc = threadCreate(
+        &self->thread, [](void* arg) { static_cast<RumbleThread*>(arg)->Main(); }, self.get(), nullptr, kStack,
+        kPriority, -2);
+    if (R_SUCCEEDED(rc)) {
+      rc = threadStart(&self->thread);
+      if (R_FAILED(rc)) {
+        threadClose(&self->thread);
+      }
+    }
+    if (R_FAILED(rc)) {
+      REXLOG_WARN("[rumble] no thread for the vibration (0x{:08X}): sent on the game's thread", rc);
+      return nullptr;
+    }
+    self->started = true;
+    return self;
+  }
+
+  // Nothing is sent once this returns.
+  ~RumbleThread() {
+    if (started) {
+      sender.Stop();
+      threadWaitForExit(&thread);
+      threadClose(&thread);
+    }
+  }
+
+  void Main() {
+    const unsigned long long cores = kCores & RexSwitchProcessCoreMask();
+    const bool placed = cores && RexSwitchSetCurrentThreadMask(63 - __builtin_clzll(cores), cores);
+    REXLOG_INFO("[rumble] vibration sent by its own thread, cores {:#x} ({})", cores, placed ? "set" : "as created");
+    sender.Loop();
+  }
+
+  bool Send(const VibrationTarget& target, uint16_t left, uint16_t right) {
+    const uint64_t from = armGetSystemTick();
+    const Result rc = SendVibration(target, left, right);
+    const uint64_t ticks = armGetSystemTick() - from;
+    total += ticks;
+    longest = std::max(longest, ticks);
+    if (R_FAILED(rc) && ++failures <= 4) {
+      REXLOG_WARN("[rumble] value not sent: 0x{:08X}", rc);
+    }
+    if (++sends % 1000 == 0) {
+      REXLOG_INFO("[rumble] {} values sent off the game's thread, {:.3f} ms each, longest {:.3f} ms", sends,
+                  double(armTicksToNs(total)) / 1e6 / double(sends), double(armTicksToNs(longest)) / 1e6);
+    }
+    return R_SUCCEEDED(rc);
+  }
+
+  ::Thread thread{};
+  bool started = false;
+  uint64_t sends = 0, failures = 0, total = 0, longest = 0;  // the sender thread's only
+  RumbleSender<VibrationTarget, kSlotCount> sender{
+      [this](const VibrationTarget& target, uint16_t left, uint16_t right) { return Send(target, left, right); }};
+};
+
 SwitchInputDriver::SwitchInputDriver(rex::ui::Window* window, size_t window_z_order)
     : InputDriver(window, window_z_order) {}
 
@@ -589,6 +687,7 @@ SwitchInputDriver::~SwitchInputDriver() {
   // XInput vibration holds until changed, so a pad left rumbling would keep
   // rumbling after the process exits.
   std::lock_guard<std::mutex> lock(mutex_);
+  rumble_.reset();  // first: a value still on its way must not follow the stop below
   for (auto& slot : slots_) {
     if (slot && slot->vibration_count) {
       std::array<HidVibrationValue, 2> stop{};
@@ -627,6 +726,9 @@ X_STATUS SwitchInputDriver::Setup() {
   }
   BuildButtonTables();
   hidPermitVibration(true);
+  if (REXCVAR_GET(input_rumble_async)) {
+    rumble_ = RumbleThread::Start();
+  }
   initialized_ = true;
   return X_STATUS_SUCCESS;
 }
@@ -1179,21 +1281,19 @@ X_RESULT SwitchInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* v
   // See the vibration_sent comment in Slot: same value as the last one sent, nothing to do.
   const uint16_t left = uint16_t(vibration->left_motor_speed);
   const uint16_t right = uint16_t(vibration->right_motor_speed);
+  const size_t index = size_t(uint64_t(id) & 0xFF);  // the slot's, see Poll
+  if (rumble_ && rumble_->sender.TakeFailure(index)) {
+    slot->vibration_sent = false;  // the thread could not send the last value: again
+  }
   if (slot->vibration_sent && slot->vibration_left == left &&
       slot->vibration_right == right) {
     return X_ERROR_SUCCESS;
   }
 
-  // XInput's left motor is the heavy low-frequency one, the right motor the
-  // light high-frequency one.
-  HidVibrationValue value{};
-  value.amp_low = float(uint16_t(vibration->left_motor_speed)) / 65535.0f;
-  value.freq_low = 160.0f;
-  value.amp_high = float(uint16_t(vibration->right_motor_speed)) / 65535.0f;
-  value.freq_high = 320.0f;
-  std::array<HidVibrationValue, 2> values = {value, value};
-  if (R_FAILED(hidSendVibrationValues(slot->vibration_handles.data(), values.data(),
-                                      slot->vibration_count))) {
+  const VibrationTarget target{slot->vibration_handles, slot->vibration_count};
+  if (rumble_) {
+    rumble_->sender.Post(index, target, left, right);
+  } else if (R_FAILED(SendVibration(target, left, right))) {
     slot->vibration_sent = false;  // retried on the next call
     return X_ERROR_FUNCTION_FAILED;
   }

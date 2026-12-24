@@ -320,6 +320,9 @@ def main():
                          'console can then compile nothing)')
     ap.add_argument('--all-990', default='1', help='non-zero 990 values enumerated by --all-ps (comma list; '
                                                    'draw.cpp sets bit i for each 7e3 target i)')
+    # ME3 (2026-12-24): the console's own record of what this cache lacked (me3_shader_trace): <key>.vert/.frag.glsl.
+    ap.add_argument('--texts', action='append', default=[],
+                    help='a me3_shader_trace folder: every text in it is a variant (its name is checked against its key)')
     a = ap.parse_args()
 
     glsl_cache = {}
@@ -395,10 +398,23 @@ def main():
                         spec[990] = c
                     all_ps.append((h, spec, 'ps'))
         print(f'deko3d_variant_cache: --all-ps: {len(all_ps)} shader variants enumerated (defaults included)')
-    if not pipelines and not all_ps:
-        sys.exit('deko3d_variant_cache: no pipelines (--list or --variants)')
-
     todo = {}
+    for folder in a.texts:
+        damaged = 0
+        for name in sorted(os.listdir(folder)):
+            m = re.fullmatch(r'([0-9A-F]{16})\.(vert|frag)\.glsl', name)
+            if not m:
+                continue
+            text = open(os.path.join(folder, name), 'rb').read()
+            key = fnv1a64(text)
+            if key != int(m.group(1), 16):
+                damaged += 1  # cut short on the card
+                continue
+            todo.setdefault(key, (key, m.group(2), text))
+        print(f'deko3d_variant_cache: --texts {folder}: {len(todo)} texts, {damaged} damaged and left out')
+    if not pipelines and not all_ps and not todo:
+        sys.exit('deko3d_variant_cache: no pipelines (--list, --variants or --texts)')
+
     seen = set()  # (shader, defines) already hashed
     missing = 0
     lines = len(pipelines)

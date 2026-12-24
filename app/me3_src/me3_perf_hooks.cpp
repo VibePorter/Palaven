@@ -78,6 +78,10 @@ REXCVAR_DEFINE_BOOL(me3_light_small_static, true, "ME3",
                     "me3_light_small_factor also leaves small static meshes out of the light's draw lists (where "
                     "nearly all of ME2's gain came from)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_light_small_dynamic, false, "ME3",
+                    "me3_light_small_factor also leaves small moving primitives out. Off since 2026-12-24: it saved 1.4-3.6 draws a "
+                    "frame and took the only light from the galaxy map's planets (black)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(me3_light_small_ab_s, 0, "ME3",
                      "A/B: me3_light_small_factor on and off in turn every this many seconds; 0 = always on")
     .range(0, 3600)
@@ -227,6 +231,7 @@ struct LightSettings {
   int32_t factor = 0;
   float max_radius = 0;
   bool statics = false;
+  bool dynamics = false;
   int32_t ab_s = 0;
   std::chrono::steady_clock::time_point start{};
 };
@@ -236,6 +241,7 @@ const LightSettings& LightCfg() {
     v.factor = REXCVAR_GET(me3_light_small_factor);
     v.max_radius = float(REXCVAR_GET(me3_light_small_max_radius));
     v.statics = REXCVAR_GET(me3_light_small_static);
+    v.dynamics = REXCVAR_GET(me3_light_small_dynamic);
     v.ab_s = REXCVAR_GET(me3_light_small_ab_s);
     v.start = std::chrono::steady_clock::now();
     REXLOG_INFO("[light-cull] me3_light_small_factor {} (max radius {:.0f}, static meshes {}, A/B {} s)", v.factor,
@@ -424,7 +430,7 @@ REX_HOOK_RAW(sub_829EA728) {
     const float cam[3] = {LF(base, view + 0x2F0), LF(base, view + 0x2F4), LF(base, view + 0x2F8)};
     // Dynamic primitives.
     const uint32_t infos = L32(base, view + 0x788);
-    if (GuestOk(infos) && id < 4096) {
+    if (cfg.dynamics && GuestOk(infos) && id < 4096) {
       const uint32_t block = infos + id * 0x9Cu + dpg * 0x1Cu;
       for (const uint32_t list : {block + 4u, block + 0x10u}) {
         const uint32_t data = L32(base, list);

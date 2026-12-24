@@ -243,6 +243,9 @@ class UserProfile {
   void SaveSetting(UserProfile::Setting*);
 };
 
+// profile_settings_async: settings not on disk yet are written now, on the calling thread (focus lost, shutdown).
+void FlushProfileSettings();
+
 }  // namespace xam
 }  // namespace system
 }  // namespace rex
