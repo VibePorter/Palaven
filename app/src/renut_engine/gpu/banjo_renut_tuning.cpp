@@ -913,6 +913,8 @@ const char *AbName(int target) {
   case 287: return "me3_gc_list";  // ME3 (2026-12-24)
   case 288: return "me3_gc_no_wait";  // ME3 (2026-12-24)
   case 289: return "me3_gc_min_gap_s";  // ME3 (2026-12-24)
+  case 290: return "me3_gc_unhash";  // ME3 (2026-12-24)
+  case 292: return "me3_gc_first_pass";  // ME3 (2026-12-24)
   case 239: return "me3_own_visibility";  // ME3 (2026-12-23)
   case 199: return "me3_occlusion_early";
   case 202: return "me3_delta_fold40";

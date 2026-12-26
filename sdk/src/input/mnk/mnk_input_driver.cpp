@@ -347,7 +347,13 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
       } else {
         at = std::atof(std::string(item.substr(0, c1)).c_str());
       }
-      const std::string btn(item.substr(c1 + 1, c2 == std::string_view::npos ? std::string_view::npos : c2 - c1 - 1));
+      std::string btn(item.substr(c1 + 1, c2 == std::string_view::npos ? std::string_view::npos : c2 - c1 - 1));
+      // me3-nx (2026-12-25): a stick only part of the way, "RX+0.3" (slow turns); without a number: all the way.
+      int32_t push = INT16_MAX;
+      if (btn.size() > 3 && (btn[2] == '+' || btn[2] == '-')) {
+        push = int32_t(std::clamp(std::atof(btn.c_str() + 3), 0.0, 1.0) * INT16_MAX);
+        btn.resize(3);
+      }
       const double dur = c2 == std::string_view::npos ? 0.25 : std::atof(std::string(item.substr(c2 + 1)).c_str());
       if (seen.size() <= me) seen.resize(me + 1);
       Seen& sn = seen[me];
@@ -363,10 +369,10 @@ X_RESULT MnkInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
       else if (btn == "UP") b |= X_INPUT_GAMEPAD_DPAD_UP; else if (btn == "DOWN") b |= X_INPUT_GAMEPAD_DPAD_DOWN;
       else if (btn == "LEFT") b |= X_INPUT_GAMEPAD_DPAD_LEFT; else if (btn == "RIGHT") b |= X_INPUT_GAMEPAD_DPAD_RIGHT;
       else if (btn == "LT") lt = 0xFF; else if (btn == "RT") rt = 0xFF;
-      else if (btn == "LX+") lx = INT16_MAX; else if (btn == "LX-") lx = -INT16_MAX;
-      else if (btn == "LY+") ly = INT16_MAX; else if (btn == "LY-") ly = -INT16_MAX;
-      else if (btn == "RX+") rx = INT16_MAX; else if (btn == "RX-") rx = -INT16_MAX;
-      else if (btn == "RY+") ry = INT16_MAX; else if (btn == "RY-") ry = -INT16_MAX;
+      else if (btn == "LX+") lx = push; else if (btn == "LX-") lx = -push;
+      else if (btn == "LY+") ly = push; else if (btn == "LY-") ly = -push;
+      else if (btn == "RX+") rx = push; else if (btn == "RX-") rx = -push;
+      else if (btn == "RY+") ry = push; else if (btn == "RY-") ry = -push;
     }
     if (out_state) {
       std::memset(out_state, 0, sizeof(*out_state));

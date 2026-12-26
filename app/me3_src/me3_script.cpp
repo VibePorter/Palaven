@@ -52,6 +52,14 @@ REXCVAR_DEFINE_BOOL(me3_script_menu_hooks, true, "ME3",
                     "Communicating sign). Without it they were passed over (B88 to B90). false: as in B90")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(me3_script_function_arg, true, "ME3",
+                    "me3_script_native: an object asked whether to leave a call out gets all four arguments, as in the original. Without "
+                    "them sub_82D94640 read a left-over number: crash on Eden Prime 2026-12-25. false: as in B88 to B94")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_script_function_arg_log, false, "ME3/Diagnostics",
+                    "me3_script_native: log what sub_82D94640 gets as its 4th argument (first 20 calls)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
 
 using s32 = int32_t;
@@ -807,6 +815,19 @@ void CallFunction(ARGS, u32 st, u32 obj, u32 result, u32 function) {
     Call(PASS, R32(R32(obj) + 0x120));
     return ctx.r3.u32 != 0;
   };
+  // "Leave this call out?": all four arguments, as in the original. sub_82D94640 compares the function's name (r6).
+  static const bool function_arg = REXCVAR_GET(me3_script_function_arg);
+  static const bool function_arg_log = REXCVAR_GET(me3_script_function_arg_log);
+  if (function_arg) {
+    ctx.r4.u64 = st;
+    ctx.r5.u64 = result;
+    ctx.r6.u64 = function;
+  }
+  if (function_arg_log && R32(R32(obj) + 0x134) == 0x82D94640u) [[unlikely]] {
+    static int n = 0;
+    if (n++ < 20)
+      REXLOG_INFO("[me3-script] sub_82D94640: 4th argument {:08X}, function {:08X}, class table {:08X}", ctx.r6.u32, function, R32(obj));
+  }
   ctx.r3.u64 = obj;
   Call(PASS, R32(R32(obj) + 0x134));
   const u32 flags = R32(function + 0x84);

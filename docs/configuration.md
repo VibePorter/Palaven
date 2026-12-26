@@ -224,6 +224,8 @@ What each one does:
 | `me3_gc_mark` | garbage collection: the marking by native code, with the game thread helping | 31 to 17 ms a collection |
 | `me3_level_unload` | removing a streamed level | about 18 ms (one measurement) to 3 |
 | `me3_gc_list`, `me3_gc_no_wait` | deleting from a list instead of searching all objects, without waiting for the render thread | runs fine on the console; no gain measured |
+| `me3_gc_first_pass` | garbage collection: the first pass over all objects reads ahead; needs `me3_gc_mark` | not measured on the console (half the time on the PC with an empty cache) |
+| `me3_gc_unhash` | garbage collection: the name tables are searched once, not once per object; needs `me3_gc_list` | not measured on the console; no gain on the PC |
 | `me3_gc_min_gap_s`, `me3_gc_delay_free_mb` | garbage collections nothing depends on wait until this many seconds after the last one (0 = off), unless less than so many MB of the game's memory are free | 4.3 to 3.0 collections a minute |
 
 `switch_guest_thread_cores` places game threads on cores by hand; the tested builds keep UE3's render thread alone on

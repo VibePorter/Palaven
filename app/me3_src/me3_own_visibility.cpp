@@ -61,6 +61,10 @@ REXCVAR_DEFINE_DOUBLE(me3_own_visibility_new_area, 1.0, "ME3/Renderer",
                       "me3_own_visibility_new_max: an object whose box covers more than this part of the screen, in percent, is always drawn at once")
     .range(0.0, 100.0)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_own_visibility_zoom, true, "ME3/Renderer",
+                    "me3_own_visibility_new_max: a zoom (aiming) does not make the answer 'visible' of an object worthless, so what was on the screen "
+                    "stays there; false = as before 2026-12-25: objects flicker when aim is pressed or released")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(me3_own_visibility_doors, false, "ME3/Renderer",
                     "me3_own_visibility: when an object that stood still begins to move (a door), draw what lies behind it at once instead of after "
                     "the first tests that count it (A/B target 265)")
@@ -91,6 +95,8 @@ REXCVAR_DEFINE_INT32(me3_own_visibility_return_move, 500, "ME3/Renderer",
                      "since (units, 100 = 1 m)")
     .range(0, 500)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(me3_own_visibility_views_log, false, "ME3/Diagnostics", "Log the views that are searched each frame ('[own-vis-views]')")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DECLARE(int32_t, me3_umbra_latent);
 REXCVAR_DECLARE(int32_t, me3_cull_small_factor);
 REXCVAR_DECLARE(int32_t, me3_cull_small_max_radius);
@@ -103,6 +109,7 @@ extern std::atomic<uint64_t> g_me2_draws_total;
 // me3_occlusion_queries.cpp
 bool Me3OwnVisMainView(const uint8_t* base, uint32_t view);
 bool Me3OwnVisCamera(uint64_t then, uint64_t now, float& rot, float& move);  // false: a cut between, or not kept
+bool Me3OwnVisSameShot(uint64_t then, uint64_t now, float& rot, float& move);  // the same, but a zoom between does not matter
 bool Me3OwnVisOnScreen(const float lo[3], const float hi[3], uint64_t frame);
 uint64_t Me3OwnVisIssue();
 bool Me3QueryCount(uint64_t seq, uint32_t& count);
@@ -555,8 +562,10 @@ void Decide(const uint8_t* base) {
 // Is there an answer of this object that still counts? (Hidden() said no.)
 bool Answered(const Object& o) {
   if (!o.any || o.zero) return false;
+  // Aiming zooms for 3-5 frames. Each of them made every answer worthless, and all but the largest objects were gone until counted anew.
+  static const bool zoom = REXCVAR_GET(me3_own_visibility_zoom);
   float rot, move;
-  if (!Me3OwnVisCamera(o.counted, g_frame, rot, move) || move > kMove) return false;
+  if (!(zoom ? Me3OwnVisSameShot : Me3OwnVisCamera)(o.counted, g_frame, rot, move) || move > kMove) return false;
   return g_frame - o.counted <= kTurnAge;  // visible a moment ago
 }
 // The rectangle on the screen (-1 to 1) around a box, and its depths. A box that reaches behind the camera: the whole screen.
@@ -1017,9 +1026,41 @@ namespace {
 bool Search(PPCContext& ctx, uint8_t* base);
 }
 
+namespace {
+// me3_own_visibility_views_log: every search of a view, in order, for a few frames after the number of views a frame changes.
+void LogView(const uint8_t* base, uint32_t camera, uint32_t commander) {
+  static uint64_t last = 0, until = 0;
+  static uint32_t views = 0, before = 0, lines = 0;
+  const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
+  if (frame != last) {
+    if (views != before) until = frame + 6;
+    before = views, views = 0, last = frame;
+  }
+  ++views;
+  if ((frame > until && frame % 150) || lines > 600) return;
+  ++lines;
+  const uint32_t view = Ld32(base, commander + 0x50), scene = Ld32(base, commander + 0x58);
+  if (!Plausible(view)) return;
+  bool asked = true, known = false;
+  size_t queued = 0;
+  {
+    const std::lock_guard lock(g_asked_mutex);
+    if (const auto it = g_asked.find(camera); it != g_asked.end() && !it->second.empty()) asked = it->second.front(), known = true, queued = it->second.size();
+  }
+  float m[9];
+  for (int i = 0; i < 9; ++i) m[i] = LdF(base, view + 0x60 + 4 * (i / 3 * 4 + i % 3));
+  const float det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+  REXLOG_INFO("[own-vis-views] frame {} view {}: camera {:08X} (taken {:08X}), view {:08X}, scene {:08X}, size {:.0f} x {:.0f}, eye {:.1f} {:.1f} {:.1f}, det {:.2f}, main {}, "
+              "Umbra asked {} (known {}, {} notes), our last search in frame {}",
+              frame, views, camera, g_taken.load(std::memory_order_relaxed), view, scene, LdF(base, view + 0x3C), LdF(base, view + 0x40), LdF(base, view + 0x2F0),
+              LdF(base, view + 0x2F4), LdF(base, view + 0x2F8), det, Me3OwnVisMainView(base, view), asked, known, queued, g_frame);
+}
+}  // namespace
+
 // In place of sub_82FF46B0 (r3 the camera, r4 the commander). False: Umbra was asked, its answer must be collected.
 bool Me3OwnVisLive(PPCContext& ctx, uint8_t* base) {
   const uint32_t camera = ctx.r3.u32, view = Ld32(base, ctx.r4.u32 + 0x50);
+  if (REXCVAR_GET(me3_own_visibility_views_log)) LogView(base, camera, ctx.r4.u32);
   bool asked = true;
   {
     const std::lock_guard lock(g_asked_mutex);

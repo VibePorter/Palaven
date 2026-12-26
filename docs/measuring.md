@@ -64,6 +64,7 @@ medians: differences of a few tenths of a millisecond are noise. Remove the line
 | 278, 279, 281 | `me3_particles_second_helper`, `me3_particles_alone_us`, `me3_static_helper_rest_ms`; 280 = 278 and 279 |
 | 282, 283 | `me3_pose_native`, `me3_pose_buffers`; 284 = both |
 | 285 - 289 | `me3_level_unload`, `me3_gc_mark`, `me3_gc_list`, `me3_gc_no_wait`, `me3_gc_min_gap_s` |
+| 290, 292 | `me3_gc_unhash`, `me3_gc_first_pass` |
 
 254 (a sweep of 251, 239, 252, 247, 255 and 238, about 3.3 minutes a round), 262 (261) and 264 (263) also log `[me3-ab]`
 lines with the CPU time of the game's own threads. These show a gain even where the frame cap hides it.

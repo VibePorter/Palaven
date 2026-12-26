@@ -343,6 +343,8 @@ Dates are 2026.
   less pops in behind doors and on turns.
 - **24 Dec:** native animation decoding and fewer cache misses: the fight reaches 37 fps, the Earth spot about 44. Loads get
   shorter, the sound louder, the planets their light back; garbage collections and level changes stutter less.
+- **25-26 Dec:** three fixes: objects vanishing in Shepard's cabin and a hang while it loads, flicker when aiming, a rare
+  crash in the native script interpreter. A new profile is recorded on the console for the next PGO build.
 
 ## 📚 Documentation
 

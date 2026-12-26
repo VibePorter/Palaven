@@ -322,6 +322,7 @@ if(MGR_RENUT_RENDERER)
                 me3_src/me3_gc_mark.cpp
                 me3_src/me3_gc_delete.cpp
                 me3_src/me3_gc_delay.cpp
+                me3_src/me3_gc_unhash.cpp
                 # ME3 (2026-12-24): animations decoded four bones at a time (me3_pose_native), pose jobs keep their memory (me3_pose_buffers).
                 me3_src/me3_pose_native.cpp
                 me3_src/me3_pose_buffers.cpp

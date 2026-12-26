@@ -28,6 +28,14 @@ $modes = @{
     busy = '--me3_static_helper_rest_ms=0', '--me3_particles_alone_us=0', '--me3_particles_parallel_log=1'
     # garbage collection and level removal: ours against the game's
     gctimes = '--me3_gc_times=true', '--me3_gc_mark=true', '--me3_gc_list=true', '--me3_gc_no_wait=true'
+    gctold = '--me3_gc_told_classes=true', '--me3_gc_times=true'
+    gchash = '--me3_gc_times=true', '--me3_gc_told_classes=true', '--me3_gc_unhash=true', '--me3_gc_unhash_check=true', '--me3_gc_list_check=true'
+    gchashtime = '--me3_gc_times=true', '--me3_gc_unhash=true'
+    gcmark = '--me3_gc_times=true', '--me3_gc_first_pass=true', '--me3_gc_mark_check=true'
+    gccold = '--me3_gc_times=true', '--me3_gc_first_pass=true', '--me3_gc_mark_bench=4'
+    gctoldcold = '--me3_gc_times=true', '--me3_gc_told_cold=true'
+    gchashcold = '--me3_gc_times=true', '--me3_gc_told_cold=true', '--me3_gc_unhash=true'
+    gcplaintime = '--me3_gc_times=true'
     gctheirs = '--me3_gc_times=true', '--me3_gc_mark=false'
     # collections in a row become one, against the game's timing
     gcgap = '--me3_gc_times=true', '--me3_gc_min_gap_s=20', '--me3_level_unload_check=true'

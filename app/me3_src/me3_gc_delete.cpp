@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "me3_gc.h"
@@ -30,6 +32,8 @@
 REXCVAR_DEFINE_BOOL(me3_gc_list, false, "ME3", "Garbage collection: the unreached objects from a list instead of three walks over all objects (A/B 287)");
 REXCVAR_DEFINE_BOOL(me3_gc_no_wait, false, "ME3", "Garbage collection: no wait for the render thread and the GPU after a purge in play (A/B 288)");
 REXCVAR_DEFINE_BOOL(me3_gc_list_check, false, "ME3", "Diagnostic: compare the list of unreached objects with the whole table, log '[gc]'");
+REXCVAR_DEFINE_BOOL(me3_gc_told_classes, false, "ME3", "Diagnostic: time of telling objects to go per class, log '[gc-told]' (needs me3_gc_list)");
+REXCVAR_DEFINE_BOOL(me3_gc_told_cold, false, "ME3", "Diagnostic: empty the PC's cache before the objects are told to go");
 REXCVAR_DECLARE(bool, me3_gc_times);
 
 REX_EXTERN(__imp__sub_824CFE88);
@@ -56,6 +60,7 @@ using u32 = uint32_t;
 using Clock = std::chrono::steady_clock;
 
 #define R32(a) REX_LOAD_U32(a)
+#define R8(a) REX_LOAD_U8(a)
 #define W32(a, v) REX_STORE_U32(a, v)     // the guest stack
 #define W32C(a, v) REX_STORE_U32_C(a, v)  // anything else
 #define FETCH(a) __builtin_prefetch(REX_RAW_ADDR(a))
@@ -83,7 +88,7 @@ bool g_valid = false;           // g_list belongs to the purge that is going on
 bool g_in_purge = false;
 
 struct Times {
-  int64_t told_ns = 0, finish_ns = 0, delete_ns = 0, most_ns = 0, wait_ns = 0, last_wait_ns = 0;
+  int64_t told_ns = 0, chains_ns = 0, finish_ns = 0, delete_ns = 0, most_ns = 0, wait_ns = 0, last_wait_ns = 0;
   u32 told = 0, calls = 0;
   bool limited = false;
 } g_times;
@@ -252,6 +257,61 @@ void Purge(PPCContext& __restrict ctx, uint8_t* base, bool limited) {
   ctx.r1.u64 = caller;
 }
 
+// me3_gc_told_classes
+std::string Name(const uint8_t* base, u32 object) {
+  if (object < 0x40000000u || object >= 0xE0000000u) return "?";
+  const u32 entry = R32(object + 0x2C);
+  if (entry < 0x40000000u || entry >= 0xE0000000u) return "?";
+  const bool narrow = !(R32(entry) & 0x40000000u);
+  std::string text;
+  for (u32 i = 0; i < 48; ++i) {
+    const u32 c = narrow ? R8(entry + 8 + i) : R8(entry + 9 + 2 * i);
+    if (c < 32 || c > 126) break;
+    text += char(c);
+  }
+  return text;
+}
+struct Told { u32 count = 0, function = 0; int64_t ns = 0; };
+std::unordered_map<u32, Told> g_told;  // by class, all collections so far
+void ReportTold(const uint8_t* base) {
+  std::vector<std::pair<u32, Told>> all(g_told.begin(), g_told.end());
+  std::sort(all.begin(), all.end(), [](auto& a, auto& b) { return a.second.ns > b.second.ns; });
+  int64_t ns = 0;
+  u32 count = 0;
+  for (auto& [c, t] : all) ns += t.ns, count += t.count;
+  REXLOG_INFO("[gc-told] so far {} objects of {} classes, {:.2f} ms", count, all.size(), ns / 1e6);
+  for (size_t i = 0; i < std::min<size_t>(all.size(), 45); ++i) {
+    const auto& [c, t] = all[i];
+    REXLOG_INFO("[gc-told]  {:6} x {:6.0f} ns = {:7.2f} ms  {:08X}  {}", t.count, double(t.ns) / t.count, t.ns / 1e6, t.function, Name(base, c));
+  }
+}
+
+// How deep the unreached objects are in the two chains sub_824CB0B0 takes them out of, and how long all the chains are.
+void ReportChains(const uint8_t* base) {
+  constexpr u32 kByName = 0x83A3E9B0u, kByOuter = 0x83A1E9B0u, kSlots = 0x8000u;
+  for (const u32 next : {0x10u, 0x14u}) {
+    const u32 table = next == 0x10 ? kByName : kByOuter;
+    u32 nodes = 0, used = 0, longest = 0, found = 0, missing = 0;
+    uint64_t steps = 0;
+    for (u32 i = 0; i < kSlots; ++i) {
+      u32 n = 0;
+      for (u32 o = R32(table + i * 4); o; o = R32(o + next)) ++n;
+      nodes += n, used += n != 0, longest = std::max(longest, n);
+    }
+    for (const u32 index : g_list) {
+      const u32 object = R32(R32(kObjects) + index * 4);
+      if (!Unreached(base, object)) continue;
+      const u32 a = R32(object + 0x2C), b = R32(object + 0x30);
+      const u32 slot = (next == 0x10 ? a ^ b : u32(int32_t(R32(object + 0x28)) >> 4) ^ b ^ a) & (kSlots - 1);
+      u32 n = 1, o = R32(table + slot * 4);
+      for (; o && o != object; o = R32(o + next)) ++n;
+      if (o) ++found, steps += n; else ++missing;
+    }
+    REXLOG_INFO("[gc-told] chains {}: {} objects in {} of {} slots, longest {}; the {} unreached ones stand at {:.1f} on average, {} not in it",
+                next == 0x10 ? "by name" : "by owner", nodes, used, kSlots, longest, found, found ? double(steps) / found : 0.0, missing);
+  }
+}
+
 // sub_824CFE88
 void CollectOurs(PPCContext& __restrict ctx, uint8_t* base) {
   const uint64_t keep = ctx.r3.u64;
@@ -278,22 +338,48 @@ void CollectOurs(PPCContext& __restrict ctx, uint8_t* base) {
   ctx.r3.u64 = state;
   sub_824E48E8(ctx, base);
 
-  const auto start = Clock::now();
+  const bool by_class = REXCVAR_GET(me3_gc_told_classes);
+  auto start = Clock::now();
   MakeList(base);
+  if (by_class && g_list.size() > 100) {
+    ReportChains(base);
+    start = Clock::now();
+  }
+  if (REXCVAR_GET(me3_gc_told_cold)) {
+    Me3GcChill();
+    start = Clock::now();
+  }
+  Me3GcUnhashBegin(base, g_list);
+  g_times.chains_ns = Since(start);
   // The cursor belongs to the purge: this walk has its own index.
   const u32 kept = R32(kCursor);
+  size_t visited = 0;
   W32C(kCursor, R32(kFirst));
   Walk(base, [&](u32, u32 object) {
     const u32 at = R32(kCursor);
+    // the object's line in its package's export table, which BeginDestroy clears
+    if (const size_t later = ++visited + 6; later < g_list.size())
+      if (const u32 other = R32(R32(kObjects) + g_list[later] * 4))
+        if (const u32 linker = R32(other + 0x1C)) __builtin_prefetch(REX_RAW_ADDR(R32(linker + 0xF0) + R32(other + 0x20) * 0x5C + 0x30), 1);
     W32C(kCursor, kept);
+    const u32 cls = R32(object + 52), function = R32(R32(object) + 0x2C);
+    const auto one = by_class ? Clock::now() : Clock::time_point{};
     ctx.r3.u64 = object;
     sub_824C0000(ctx, base);
+    if (by_class) {
+      Told& t = g_told[cls];
+      ++t.count;
+      t.function = function;
+      t.ns += Since(one);
+    }
     W32C(kCursor, at);
     ++g_times.told;
     return true;
   });
   W32C(kCursor, kept);
   g_times.told_ns = Since(start);
+  Me3GcUnhashEnd(base);
+  if (by_class && g_times.told > 100) ReportTold(base);
   g_valid = true;
 
   ctx.r4.u64 = 0x5B;
@@ -354,9 +440,9 @@ REX_HOOK_RAW(sub_824CF948) {
     else REXLOG_ERROR("[gc] purge check: DIFFERENT, {} objects left behind, {}, first index {}", left.size(), ours ? "ours" : "the game's", left[0]);
   }
   if (REXCVAR_GET(me3_gc_times))
-    REXLOG_INFO("[gc] purge over ({}, {}): {} objects, {:.2f} ms in {} calls, longest {:.2f}; told to go {:.2f} ({} objects); waited for the "
+    REXLOG_INFO("[gc] purge over ({}, {}): {} objects, {:.2f} ms in {} calls, longest {:.2f}; told to go {:.2f} ({} objects, list and chains {:.2f}); waited for the "
                 "render thread {:.2f} ms", ours ? "ours" : "the game's", limited ? "in play" : "all at once", R32(kDeleted), total / 1e6, g_times.calls,
-                g_times.most_ns / 1e6, g_times.told_ns / 1e6, g_times.told, g_times.wait_ns / 1e6);
+                g_times.most_ns / 1e6, g_times.told_ns / 1e6, g_times.told, g_times.chains_ns / 1e6, g_times.wait_ns / 1e6);
   total = 0;
 }
 

@@ -89,6 +89,10 @@
 #include "me2_src/me2_occlusion_bounds.h"       // ME3 (2026-12-22, me3_umbra_latent): ME2's test-box bounds (header only)
 
 // ME3 (2026-12-13, occlusion queries port): the cvars (ME2's me2_occlusion_* of the same role, ME2's defaults).
+REXCVAR_DEFINE_BOOL(me3_main_view_only, true, "ME3/Renderer",
+                    "Occlusion answers: only the player's own view counts as the main view, never a reflection of it (Shepard's cabin); "
+                    "false = any large view, as before 2026-12-25")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(me3_occlusion_queries, true, "ME3/Occlusion",
                     "Real occlusion queries for UE3's occlusion reads (host queries around the query's draws; lens "
                     "flares, per-primitive and shadow occlusion culling); off = every occlusion query answers visible "
@@ -891,9 +895,22 @@ int32_t CutVisibleFrames() {
   return n;
 }
 
-void LatentNoteView(const Me2OcclusionView& v, uint64_t frame);  // me3_umbra_latent (below)
+void LatentNoteView(const Me2OcclusionView& v, uint64_t frame, bool cut);  // me3_umbra_latent (below)
 int LatentMode();
 void CpuNoteView(const uint8_t* base, uint32_t view, uint64_t frame, const Me2OcclusionView& current);
+
+// ME3 (2026-12-25, Shepard's cabin): a reflection is drawn before the player's view, from the same scene and nearly as large (1024 x 720
+// against 1280 x 720). Taken for the camera, it gave objects 'hidden' answers of the mirror (things vanished on slow turns), and two "main"
+// views a frame could leave out both of Umbra's searches at once and stop the game. A mirrored view matrix has a negative determinant.
+bool MirroredView(const uint8_t* base, uint32_t view) {
+  float m[9];
+  for (unsigned i = 0; i < 9; ++i) m[i] = LoadF(base, view + 0x60 + 4 * (i / 3 * 4 + i % 3));
+  return m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]) < 0.0f;
+}
+bool OneMainView() {
+  static const bool on = REXCVAR_GET(me3_main_view_only);
+  return on;
+}
 
 // The renderer's first view (InitViews r3 = FSceneRenderer: views TArray +0x50 / +0x54, 0xFE0 bytes a view; view +0x60
 // ViewMatrix, +0xA0 ProjectionMatrix, +0x3C / +0x40 SizeX / SizeY as floats, read so by sub_82A12140). Only the main
@@ -905,6 +922,7 @@ void ObserveCamera(const uint8_t* base, uint32_t renderer) {
   if (views <= 0 || views > 16 || !Readable(view, 0xFE0)) return;
   const uint64_t frame = g_sa2_game_frames.load(std::memory_order_relaxed);
   if (frame == g_observed_frame) return;
+  if (OneMainView() && MirroredView(base, view)) return;
   const float sx = LoadF(base, view + 0x3C), sy = LoadF(base, view + 0x40);
   const float area = sx * sy;
   if (!std::isfinite(area) || area <= 0.0f) return;
@@ -925,7 +943,7 @@ void ObserveCamera(const uint8_t* base, uint32_t renderer) {
   g_view_history.rot_cut = cut_rot;
   g_view_history.spike_factor = spike;
   const unsigned reason = g_view_history.Observe(current, frame);
-  LatentNoteView(current, frame);  // ME3 (2026-12-22, me3_umbra_latent): the camera rules' view history
+  LatentNoteView(current, frame, (reason & ~unsigned(Me2OcclusionViewHistory::kProjection)) != 0);  // ME3 (2026-12-22, me3_umbra_latent): the camera rules' view history
   CpuNoteView(base, view, frame, current);  // ME3 (2026-12-22, me3_umbra_cpu): the depth grid's camera
   // A cut is the camera turning or moving at once (or a frame gap), not a projection change alone (ME2 run 6: most
   // detections were zooms / FOV moves with the camera in place).
@@ -1005,16 +1023,20 @@ bool LatentActive() {
 struct LatViewAt {
   uint64_t frame = ~uint64_t(0);
   uint64_t epoch = 0;
+  uint64_t shot = 0;  // as the epoch, but a zoom (only the projection changed) does not begin a new one
   Me2OcclusionView v;
 };
 constexpr uint32_t kLatViewHist = 256;
 LatViewAt g_lat_view[kLatViewHist];
 uint64_t g_lat_view_latest = ~uint64_t(0);
+uint64_t g_shot = 1;
 
-void LatentNoteView(const Me2OcclusionView& v, uint64_t frame) {
+void LatentNoteView(const Me2OcclusionView& v, uint64_t frame, bool cut) {
+  g_shot += cut;
   LatViewAt& e = g_lat_view[frame & (kLatViewHist - 1)];
   e.frame = frame;
   e.epoch = g_view_history.epoch;
+  e.shot = g_shot;
   e.v = v;
   g_lat_view_latest = frame;
 }
@@ -1025,6 +1047,16 @@ const LatViewAt* LatViewEntry(uint64_t f) {
 const Me2OcclusionView* LatView(uint64_t f) {
   const LatViewAt* e = LatViewEntry(f);
   return e ? &e->v : nullptr;
+}
+
+// Is this the view kept for this frame (the player's)? The caller has checked that one was kept.
+bool IsKeptView(const uint8_t* base, uint32_t view, uint64_t frame) {
+  if (!OneMainView()) return true;
+  const Me2OcclusionView* v = LatView(frame);
+  if (!v) return false;
+  for (unsigned i = 0; i < 16; ++i)
+    if (LoadF(base, view + 0x60 + 4 * i) != v->view[i]) return false;
+  return true;
 }
 
 // How far the camera of 'then' is from that of 'now': the largest change of a rotation element and the distance moved;
@@ -1783,7 +1815,7 @@ uint32_t LatentBefore(uint8_t* base, uint32_t commander, uint32_t recs, uint32_t
   const uint32_t view = Readable(commander, 0x58) ? LoadBE(base, commander + 0x50) : 0;
   if (view && g_lat_view_latest == frame && Readable(view, 0x44)) {
     const float area = LoadF(base, view + 0x3C) * LoadF(base, view + 0x40);
-    main = std::isfinite(area) && area > 0.0f && area >= 0.5f * g_main_area;
+    main = std::isfinite(area) && area > 0.0f && area >= 0.5f * g_main_area && IsKeptView(base, view, frame);
   }
   g_plan_main = main;
   const bool live = LatentMode() == 2 && banjo::renut_gpu::Me3UmbraLatentAbOn();
@@ -2343,11 +2375,15 @@ uint64_t Me3OwnVisIssue() {
 bool Me3OwnVisMainView(const uint8_t* base, uint32_t view) {
   if (!LatentActive() || g_lat_view_latest != g_sa2_game_frames.load(std::memory_order_relaxed)) return false;
   const float area = LoadF(base, view + 0x3C) * LoadF(base, view + 0x40);
-  return std::isfinite(area) && area > 0.0f && area >= 0.5f * g_main_area;
+  return std::isfinite(area) && area > 0.0f && area >= 0.5f * g_main_area && IsKeptView(base, view, g_lat_view_latest);
 }
 bool Me3OwnVisCamera(uint64_t then, uint64_t now, float& rot, float& move) {
   const LatViewAt* a = LatViewEntry(then);
   return a && a->epoch == g_view_history.epoch && CameraDelta(then, now, rot, move);
+}
+bool Me3OwnVisSameShot(uint64_t then, uint64_t now, float& rot, float& move) {
+  const LatViewAt* a = LatViewEntry(then);
+  return a && a->shot == g_shot && CameraDelta(then, now, rot, move);
 }
 bool Me3OwnVisOnScreen(const float lo[3], const float hi[3], uint64_t frame) {
   Me2OcclusionBounds b;

@@ -336,7 +336,7 @@ class Me2App : public rex::ReXApp {
            // The walks after it from a list, and no wait for the GPU at the end (me3_gc_delete.cpp; A/B 287, 288).
            "me3_gc_list = false\nme3_gc_no_wait = false\n"
            // Collections in a row become one: seconds between two, 0 = off (me3_gc_delay.cpp; A/B 289).
-           "me3_gc_min_gap_s = 0.0\nme3_gc_delay_free_mb = 64\n"
+           "me3_gc_min_gap_s = 0.0\nme3_gc_delay_free_mb = 64\nme3_gc_unhash = false\nme3_gc_first_pass = false\n"
            // ME3 (2026-12-24): animations decoded by our own code, pose jobs keep their memory (me3_pose_native.cpp, me3_pose_buffers.cpp; A/B 282, 283).
            "me3_pose_native = false\nme3_pose_buffers = false\n"
            // ME3 (2026-12-24): our draw thread (work/me3_perf_map/draw_thread_1224.md; A/B 274, 275, 276).

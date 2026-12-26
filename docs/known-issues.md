@@ -1,6 +1,6 @@
 # 🚧 Known issues
 
-Palaven is a work in progress. What is known not to work, or not yet verified (as of 2026-12-24):
+Palaven is a work in progress. What is known not to work, or not yet verified (as of 2026-12-26):
 
 ## Performance
 
@@ -23,6 +23,10 @@ Palaven is a work in progress. What is known not to work, or not yet verified (a
   Switch build needs its shaders converted again and a new pipeline cache ([building.md](building.md#5-switch-shaders-windows)).
   580 pixel shaders changed with it (stored gradients, `setGradients`, too), so other surfaces may look different.
 - Black planets on the galaxy map: fixed and seen fixed on the PC, not confirmed on the console yet.
+- Objects vanishing on slow turns in Shepard's cabin, and a hang while the cabin loads: a reflection was taken for the
+  player's camera. Fixed (`me3_main_view_only`, on by default) and seen fixed on the PC, not confirmed on the console yet.
+- Objects flickering when aim is pressed or released, with `me3_own_visibility` on: fixed on the PC
+  (`me3_own_visibility_zoom`, on by default), not confirmed on the console yet.
 - `me3_occlusion_cpu = 2` (live CPU occlusion) is guarded and still being validated; the default is `0`.
 
 - With `me3_umbra_latent`, `me3_umbra_shapes`, `me3_own_visibility` or `me3_occlusion_no_wait` on, an object can be
@@ -37,6 +41,11 @@ Palaven is a work in progress. What is known not to work, or not yet verified (a
 - The overall volume was too low; it is 6 dB louder now (`audio_output_gain = 2.0`).
 
 ## Game
+
+- A rare crash in play with `me3_script_native` on: the native script interpreter left out arguments of one call. Fixed
+  (`me3_script_function_arg`, on by default); the crash itself could not be reproduced, so please report it if it comes back.
+- Saves converted from the PC version can carry door and story flag ids in the wrong byte order: doors open too early and
+  triggers fire twice (seen on Eden Prime, as a black sky). The fault is in the save, not in the port.
 
 Reported by a tester from saves across the campaign (build not stated), not reproduced yet:
 

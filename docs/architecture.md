@@ -68,7 +68,7 @@ console would stall the game.
 | `me3_texture_update.cpp` | the texture streaming update without its wait |
 | `me3_pose_native.cpp`, `me3_pose_buffers.cpp` | animations decoded by native code; animation jobs that keep their memory |
 | `me3_actor_updates.cpp`, `me3_actor_ticks.cpp` | the loops over actors with fewer cache misses and calls |
-| `me3_gc_mark.cpp`, `me3_gc_delete.cpp`, `me3_gc_delay.cpp`, `me3_level_unload.cpp` | garbage collection (marking, deleting, merging requests) and the removal of streamed levels |
+| `me3_gc_mark.cpp`, `me3_gc_delete.cpp`, `me3_gc_unhash.cpp`, `me3_gc_delay.cpp`, `me3_level_unload.cpp` | garbage collection (marking, deleting, merging requests) and the removal of streamed levels |
 | `me3_loading.cpp` | indexes for the name searches at the start, the texture wait of a load |
 | `me3_anim_rate.cpp`, `me3_script.cpp` | animation at half rate for unseen characters; a native interpreter for UnrealScript |
 | `me3_sound.cpp` | hot loops of the Wwise sound engine in native code |
